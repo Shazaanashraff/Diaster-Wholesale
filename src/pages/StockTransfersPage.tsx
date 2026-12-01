@@ -6,9 +6,9 @@ import {
 import type { StockTransferItem } from '../types';
 import { getLocations } from '../services/supplierService';
 import { getProducts } from '../services/productService';
-import { getInventory } from '../services/inventoryService'; // Total stock (all locations) — managers see this to plan transfers
+import { getInventoryByLocation, buildLocationStockMap, type InventoryByLocationRow } from '../services/inventoryService'; // Per-location stock — same source as the Stock page
 import { usePermissions } from '../utils/permissions';
-import type { StockTransfer, Location, Product, ProductStock } from '../types';
+import type { StockTransfer, Location, Product } from '../types';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { SearchableSelect } from '../components/SearchableSelect';
 import { cn } from '../lib/utils';
@@ -32,7 +32,7 @@ export const StockTransfersPage: React.FC = () => {
   const [transfers, setTransfers] = useState<StockTransfer[]>([]);
   const [locations, setLocations] = useState<Location[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
-  const [inventory, setInventory] = useState<ProductStock[]>([]);
+  const [locationStock, setLocationStock] = useState<InventoryByLocationRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [panelOpen, setPanelOpen] = useState(false);
@@ -57,9 +57,9 @@ export const StockTransfersPage: React.FC = () => {
     setLoading(true);
     try {
       const [t, l, p, inv] = await Promise.all([
-        getStockTransfers(), getLocations(), getProducts(), getInventory(),
+        getStockTransfers(), getLocations(), getProducts(), getInventoryByLocation(),
       ]);
-      setTransfers(t); setLocations(l); setProducts(p); setInventory(inv);
+      setTransfers(t); setLocations(l); setProducts(p); setLocationStock(inv);
     } catch (e: any) { showToast(e.message, false); }
     finally { setLoading(false); }
   }
@@ -73,16 +73,12 @@ export const StockTransfersPage: React.FC = () => {
       (t.to_location as any)?.name?.toLowerCase().includes(search.toLowerCase())
     ), [transfers, search]);
 
-  // Stock map for validation and display
-  const stockMap = useMemo(() => {
-    const m: Record<string, number> = {};
-    for (const inv of inventory) {
-      m[inv.product_id] =
-        (inv.cartons_in - inv.cartons_sold + inv.carton_adj) * inv.pieces_per_carton +
-        (inv.pieces_in - inv.pieces_sold + inv.piece_adj);
-    }
-    return m;
-  }, [inventory]);
+  // Stock map for validation and display: units at the SELECTED source location only
+  // (product_stock_by_location — identical to what the Stock page shows for it).
+  const stockMap = useMemo(
+    () => buildLocationStockMap(locationStock, form.from_location_id),
+    [locationStock, form.from_location_id],
+  );
 
   // Products sorted: in-stock first
   const sortedProducts = useMemo(() =>
@@ -332,7 +328,7 @@ export const StockTransfersPage: React.FC = () => {
                 </div>
                 <div className="space-y-2">
                   {items.map((item, idx) => {
-                    const available = item.product_id ? (stockMap[item.product_id] ?? 0) : null;
+                    const available = item.product_id && form.from_location_id ? (stockMap[item.product_id] ?? 0) : null;
                     const overStock = available !== null && item.quantity > available;
                     return (
                       <div key={idx} className={cn('rounded-xl border p-3 space-y-2', overStock ? 'border-red-500/30 bg-red-500/5' : 'border-[#2b313a] bg-[#1d222a]')}>
@@ -345,7 +341,9 @@ export const StockTransfersPage: React.FC = () => {
                               const stock = stockMap[p.id] ?? 0;
                               return {
                                 value: p.id,
-                                label: `${stock <= 0 ? '⚠ ' : ''}${p.item_code} — ${p.name} (${stock} in stock)`,
+                                label: form.from_location_id
+                                  ? `${stock <= 0 ? '⚠ ' : ''}${p.item_code} — ${p.name} (${stock} in stock)`
+                                  : `${p.item_code} — ${p.name}`,
                                 searchLabel: `${p.item_code} ${p.name}`,
                               };
                             })}

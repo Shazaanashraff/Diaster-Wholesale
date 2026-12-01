@@ -1,6 +1,7 @@
 import { supabase } from '../lib/supabase';
 import type { Product, ProductStock, StockAdjustment } from '../types';
 import { computeStock } from '../utils/stockUtils';
+import { fetchAllRows } from '../lib/fetchAllRows';
 
 /** Columns for stock views — avoids select('*') egress. */
 export const SHOP_STOCK_COLUMNS =
@@ -79,18 +80,43 @@ export async function getInventory(): Promise<ProductStock[]> {
  * Used by Inventory page for location-wise filtering.
  */
 export async function getInventoryByLocation(): Promise<InventoryByLocationRow[]> {
-  const { data, error } = await supabase
-    .from('product_stock_by_location')
-    .select('product_id, item_code, name, pieces_per_carton, location_id, location_name, location_type, total_units')
-    .order('location_name', { ascending: true })
-    .order('name', { ascending: true });
-
-  if (error) {
-    console.error('getInventoryByLocation error:', error.message);
-    throw new Error(error.message);
+  // product_stock_by_location has one row per product per location, so it passes
+  // the 1000-row API cap on a big catalogue — page through it. The stable order
+  // (…, product_id, location_id) keeps pages from skipping or repeating rows.
+  try {
+    return await fetchAllRows<InventoryByLocationRow>((from, to) =>
+      supabase
+        .from('product_stock_by_location')
+        .select('product_id, item_code, name, pieces_per_carton, location_id, location_name, location_type, total_units')
+        .order('location_name', { ascending: true })
+        .order('name', { ascending: true })
+        .order('product_id', { ascending: true })
+        .order('location_id', { ascending: true })
+        .range(from, to),
+    );
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    console.error('getInventoryByLocation error:', message);
+    throw new Error(message);
   }
+}
 
-  return (data ?? []) as InventoryByLocationRow[];
+/**
+ * Units available per product at ONE location — the same number the Stock page
+ * shows for that location (both read product_stock_by_location). Clamped at 0.
+ * Stock Transfers uses this so its "available" check can never disagree with Stock.
+ */
+export function buildLocationStockMap(
+  rows: InventoryByLocationRow[],
+  locationId: string,
+): Record<string, number> {
+  const map: Record<string, number> = {};
+  if (!locationId) return map;
+  for (const row of rows) {
+    if (row.location_id !== locationId) continue;
+    map[row.product_id] = (map[row.product_id] ?? 0) + Math.max(0, Number(row.total_units ?? 0));
+  }
+  return map;
 }
 
 /**
