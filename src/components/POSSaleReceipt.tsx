@@ -93,6 +93,35 @@ interface POSSaleReceiptProps {
 const fmt = (n: number) =>
   Number(n).toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+/**
+ * Styling of the print copy (80mm roll). Emitted twice from this one function — inside
+ * `@media print`, and under `.rcp-measuring` for the off-screen height measurement — so
+ * the measured height always matches what actually prints.
+ */
+const printCopyCss = (root: string) => `
+  ${root} {
+    width: 80mm !important;
+    margin: 0 auto !important;
+    padding: 0 1mm !important;
+    font-size: 13px !important;
+    line-height: 1.42 !important;
+  }
+  ${root}, ${root} * {
+    /* Force every line bold + pure black so thermal output is dark and legible */
+    font-weight: 700 !important;
+    color: #000 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  ${root} img {
+    display: block !important;
+    margin: 0 auto 4px !important;
+    width: 48mm !important;
+    height: auto !important;
+    filter: grayscale(100%) contrast(1.6) brightness(0.5) !important;
+  }
+`;
+
 export const POSSaleReceipt: React.FC<POSSaleReceiptProps> = ({ data, onClose }) => {
   const printRef = useRef<HTMLDivElement>(null);
 
@@ -133,16 +162,24 @@ export const POSSaleReceipt: React.FC<POSSaleReceiptProps> = ({ data, onClose })
   const invType = paymentSplits.length > 1 ? 'SPLIT' : primaryMethod;
 
   const handlePrint = () => {
-    // `@page { size: 80mm auto }` isn't reliably honoured by Chromium's
-    // print pipeline for continuous-roll widths — it's been observed
-    // falling back to a fixed page length regardless, which is what
-    // truncates long bills. Measure the actual rendered receipt height
-    // (the on-screen preview and the print copy share the same width/
-    // font stack) and set an explicit page height instead of "auto".
-    const heightPx = printRef.current?.scrollHeight ?? 0;
-    const heightMm = Math.ceil(heightPx * 25.4 / 96) + 15; // + buffer for the print copy's slightly larger font-size
+    // The roll has no fixed length, so the page height has to follow the bill.
+    // `@page { size: 80mm auto }` is not reliably honoured by Chromium for
+    // continuous rolls, so we set an explicit height — measured from the PRINT
+    // copy itself (13px bold, 80mm wide), NOT the on-screen preview, which uses
+    // a smaller font and wraps differently. Measuring the preview under-counted
+    // long bills: content overflowed the page, the top (logo) was cut off and the
+    // bill split into several pages / cuts.
+    const printEl = document.getElementById('pos-receipt-printable');
+    let heightMm = 0;
+    if (printEl) {
+      // Lay the print copy out off-screen with the exact print styling, measure, restore.
+      printEl.classList.add('rcp-measuring');
+      const heightPx = printEl.getBoundingClientRect().height;
+      printEl.classList.remove('rcp-measuring');
+      heightMm = Math.ceil((heightPx * 25.4) / 96) + 8; // small safety margin only
+    }
     const pageSizeStyle = document.getElementById('pos-receipt-page-size');
-    if (pageSizeStyle && heightMm > 15) {
+    if (pageSizeStyle && heightMm > 8) {
       pageSizeStyle.textContent = `@media print { @page { size: 80mm ${heightMm}mm; margin: 0; } }`;
     }
     window.print();
@@ -225,7 +262,7 @@ export const POSSaleReceipt: React.FC<POSSaleReceiptProps> = ({ data, onClose })
           const amt = Math.max(0, rate - perUnitDisc) * qty;
           return (
             <div key={item.product.id} style={{ marginBottom: 5, fontSize: 12 }}>
-              <div style={{ fontWeight: 900, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              <div style={{ fontWeight: 900, whiteSpace: 'normal', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
                 {i + 1}. {item.product.name.toUpperCase()}
               </div>
               {item.product.item_code && (
@@ -252,7 +289,7 @@ export const POSSaleReceipt: React.FC<POSSaleReceiptProps> = ({ data, onClose })
               const qty = r.quantityCartons * ppc + r.quantityPieces;
               return (
                 <div key={`ret-${r.product.id}-${i}`} style={{ marginBottom: 5, fontSize: 12 }}>
-                  <div style={{ fontWeight: 900, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  <div style={{ fontWeight: 900, whiteSpace: 'normal', overflowWrap: 'anywhere', wordBreak: 'break-word' }}>
                     {i + 1}. {r.product.name.toUpperCase()}
                   </div>
                   {r.product.item_code && (
@@ -396,34 +433,29 @@ export const POSSaleReceipt: React.FC<POSSaleReceiptProps> = ({ data, onClose })
     <>
       {/* Print-only styles */}
       <style>{`
+        /* Off-screen layout used by handlePrint to measure the real printed height. */
+        #pos-receipt-printable.rcp-measuring {
+          display: block !important;
+          position: absolute !important;
+          left: -10000px !important;
+          top: 0 !important;
+          visibility: hidden !important;
+        }
+        ${printCopyCss('#pos-receipt-printable.rcp-measuring')}
         @media print {
           /* #pos-receipt-printable is a portal appended straight to <body>,
              so hiding everything else that's actually a direct body child
              (the app root) leaves only the receipt, in normal document
              flow, for the page to size itself around. */
+          html, body { height: auto !important; overflow: visible !important; margin: 0 !important; padding: 0 !important; }
           body > *:not(#pos-receipt-printable) { display: none !important; }
           #pos-receipt-printable {
             display: block !important;
-            width: 80mm !important;
-            margin: 0 auto !important;
-            padding: 0 1mm !important;
-            font-size: 13px !important;
-            line-height: 1.42 !important;
+            /* one continuous bill: never split across pages (single cut) */
+            break-inside: avoid !important;
+            page-break-inside: avoid !important;
           }
-          #pos-receipt-printable, #pos-receipt-printable * {
-            /* Force every line bold + pure black so thermal output is dark and legible */
-            font-weight: 700 !important;
-            color: #000 !important;
-            -webkit-print-color-adjust: exact !important;
-            print-color-adjust: exact !important;
-          }
-          #pos-receipt-printable img {
-            display: block !important;
-            margin: 0 auto 4px !important;
-            width: 48mm !important;
-            height: auto !important;
-            filter: grayscale(100%) contrast(1.6) brightness(0.5) !important;
-          }
+          ${printCopyCss('#pos-receipt-printable')}
           @page {
             size: 80mm auto;
             margin: 0;
