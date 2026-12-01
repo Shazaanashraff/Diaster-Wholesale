@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import { BillReturnHistory } from './BillReturnHistory';
 import { POSSaleReceipt, splitInvoiceLinesForReceipt, exchangeForFromNotes, type SaleReceiptData } from './POSSaleReceipt';
 
 interface Props {
@@ -60,8 +61,8 @@ export const InvoiceViewModal: React.FC<Props> = ({ invoiceId, onClose }) => {
   }, [invoiceId]);
 
   return (
-    <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-      <div className="relative">
+    <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+      <div className="relative flex flex-col lg:flex-row items-start gap-4 max-h-full">
         <button
           onClick={onClose}
           className="absolute -top-8 right-0 flex items-center gap-1 text-gray-400 hover:text-white text-xs transition-colors"
@@ -69,7 +70,11 @@ export const InvoiceViewModal: React.FC<Props> = ({ invoiceId, onClose }) => {
           <X size={12} /> Close Preview
         </button>
         {data ? (
-          <POSSaleReceipt data={data} onClose={onClose} />
+          <>
+            <POSSaleReceipt data={data} onClose={onClose} />
+            {/* Every return/exchange done on this bill (renders nothing if there are none) */}
+            <BillReturnHistory invoiceId={invoiceId} className="w-full lg:w-[420px] shrink-0" />
+          </>
         ) : error ? (
           <div className="bg-[#171c23] border border-red-500/30 rounded-2xl p-6 text-sm text-red-400">{error}</div>
         ) : (

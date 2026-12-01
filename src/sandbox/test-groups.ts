@@ -101,9 +101,11 @@ export const TEST_GROUPS: TestGroup[] = [
   {
     id: 'reports',
     label: 'Reports',
-    vitestFiles: [],
+    vitestFiles: ['src/lib/fetchAllRows.test.ts', 'src/utils/reportUtils.period.test.ts'],
     e2e: null,
-    unitDesc: NO_TESTS_YET,
+    unitDesc:
+      'Report date periods ("Last 6 Months", no "All Time") and the fetch-all-pages helper that ' +
+      'keeps long ranges from being cut off at the 1000-row API limit.',
     e2eDesc: null,
   },
   {

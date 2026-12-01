@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
 import { cancelInvoice } from '../../services/posService';
 import { getSalespeople, type Salesperson } from '../../services/salespersonService';
+import { BillReturnHistory } from '../../components/BillReturnHistory';
 import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate, isClearedForReporting } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -579,6 +580,9 @@ export const DailySalesReport: React.FC = () => {
                       </tbody>
                     </table>
                   </div>
+
+                  {/* Returns & exchanges done on this bill (renders nothing if none) */}
+                  <BillReturnHistory invoiceId={detailInvoice.id} />
 
                   {/* Summary + Payments */}
                   {(() => {

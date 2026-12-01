@@ -6,6 +6,7 @@ import { getCustomerById } from '../services/customerService';
 import { isOverCreditLimit, getRemainingCredit } from '../utils/creditCheck';
 import type { Customer } from '../types';
 import { usePermissions } from '../utils/permissions';
+import { displayRole, fmtDateTime } from '../components/BillReturnHistory';
 import { cn } from '../lib/utils';
 import {
   Search, RotateCcw, ChevronDown, ChevronUp, RefreshCw,
@@ -24,6 +25,8 @@ interface InvoiceRow {
   created_at: string;
   payment_status: string;
   items: InvoiceItemRow[];
+  /** Some earlier (non-cancelled) return/exchange already took items off this bill. */
+  returned_before: boolean;
 }
 
 interface InvoiceItemRow {
@@ -36,6 +39,10 @@ interface InvoiceItemRow {
   unit_price: number;
   total: number;
   pieces_per_carton: number;
+  /** Total pieces sold on this line (cartons × pieces-per-carton + loose pieces). */
+  sold_pieces: number;
+  /** Pieces still returnable = sold minus what earlier non-cancelled returns already took. */
+  remaining_pieces: number;
 }
 
 interface SelectedReturnItem {
@@ -43,8 +50,9 @@ interface SelectedReturnItem {
   product_id: string;
   product_name: string;
   unit_price: number;
-  max_cartons: number;
-  max_pieces: number;
+  /** Most pieces that can still be returned on this line (remaining quantity). */
+  max_total_pieces: number;
+  sold_pieces: number;
   pieces_per_carton: number;
   return_cartons: number;
   return_pieces: number;
@@ -78,6 +86,64 @@ interface SalesReturn {
   customer_id: string | null;
   returned_by: string;
   created_at: string;
+  branch: string | null;
+  old_bill_override: boolean;
+}
+
+/** Normal staff can return bills up to 10 days old; Admin/Accountant up to 6 months. */
+const STANDARD_RETURN_WINDOW_DAYS = 10;
+const EXTENDED_RETURN_WINDOW_MONTHS = 6;
+
+function startOfDayDaysAgo(days: number): Date {
+  const d = new Date();
+  d.setDate(d.getDate() - days);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+function startOfDayMonthsAgo(months: number): Date {
+  const d = new Date();
+  d.setMonth(d.getMonth() - months);
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+/**
+ * Pieces already returned per invoice line, across EVERY earlier non-cancelled return or
+ * exchange on those bills. (sales_return_items.invoice_item_id links a returned line back
+ * to the exact bill line, so several returns on one bill add up correctly.)
+ */
+async function loadReturnedPieces(
+  invoiceIds: string[],
+  ppcByItemId: Map<string, number>,
+): Promise<Map<string, number>> {
+  const returned = new Map<string, number>();
+  if (invoiceIds.length === 0) return returned;
+  const { data } = await supabase
+    .from('sales_returns')
+    .select('status, sales_return_items(invoice_item_id, return_cartons, return_pieces)')
+    .in('original_invoice_id', invoiceIds)
+    .neq('status', 'Cancelled');
+  for (const ret of (data ?? []) as any[]) {
+    for (const it of ret.sales_return_items ?? []) {
+      if (!it.invoice_item_id) continue;
+      const ppc = ppcByItemId.get(it.invoice_item_id) || 1;
+      const pieces = Number(it.return_cartons ?? 0) * ppc + Number(it.return_pieces ?? 0);
+      returned.set(it.invoice_item_id, (returned.get(it.invoice_item_id) ?? 0) + pieces);
+    }
+  }
+  return returned;
+}
+
+/** The original bill an exchange chain started from (a bill that is not an exchange result is its own root). */
+async function resolveRootInvoiceId(invoiceId: string): Promise<string> {
+  const { data } = await supabase
+    .from('sales_returns')
+    .select('root_invoice_id, original_invoice_id')
+    .eq('exchange_invoice_id', invoiceId)
+    .order('created_at', { ascending: false })
+    .limit(1);
+  const row = (data ?? [])[0] as { root_invoice_id: string | null; original_invoice_id: string } | undefined;
+  return row?.root_invoice_id ?? row?.original_invoice_id ?? invoiceId;
 }
 
 const RETURN_REASONS = ['Damaged', 'Defective', 'Wrong Item', 'Customer Changed Mind', 'Other'];
@@ -118,8 +184,11 @@ async function deductStock(productId: string, totalPieces: number) {
 // ─── Main Component ────────────────────────────────────────────────────────────
 
 export const ReturnsPage: React.FC = () => {
-  const { role } = usePermissions();
+  const { role, roleLabel } = usePermissions();
+  // Admin and Accountant share the extended (6 month) return window; everyone else gets 10 days.
   const isAdmin = role === 'admin' || role === 'accountant';
+  const [shopLocation, setShopLocation] = useState<{ id: string; name: string } | null>(null);
+  const [rootInvoiceId, setRootInvoiceId] = useState<string | null>(null);
 
   const [tab, setTab] = useState<'new' | 'history'>('new');
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -144,6 +213,9 @@ export const ReturnsPage: React.FC = () => {
   const [salespeople, setSalespeople] = useState<Salesperson[]>([]);
   const [selectedSalespersonId, setSelectedSalespersonId] = useState<string>('');
   const [paidSoFar, setPaidSoFar] = useState(0);
+  // Credit already released to the customer by EARLIER returns on this bill (so a second return
+  // can't release the same unpaid balance again).
+  const [creditReleasedBefore, setCreditReleasedBefore] = useState(0);
   const [returnCustomer, setReturnCustomer] = useState<Customer | null>(null);
 
   // Submit
@@ -181,16 +253,13 @@ export const ReturnsPage: React.FC = () => {
       .order('created_at', { ascending: false })
       .limit(60);
 
+    // The return window ALWAYS applies — picking an older date must not get around it.
+    const windowStart = isAdmin
+      ? startOfDayMonthsAgo(EXTENDED_RETURN_WINDOW_MONTHS)
+      : startOfDayDaysAgo(STANDARD_RETURN_WINDOW_DAYS);
+    q = q.gte('created_at', windowStart.toISOString());
     if (searchDate) {
       q = q.gte('created_at', `${searchDate}T00:00:00`).lte('created_at', `${searchDate}T23:59:59`);
-    } else {
-      const cutoff = new Date();
-      if (isAdmin) {
-        cutoff.setMonth(cutoff.getMonth() - 2);
-      } else {
-        cutoff.setDate(cutoff.getDate() - 10);
-      }
-      q = q.gte('created_at', cutoff.toISOString());
     }
 
     if (searchTerm.trim()) q = q.ilike('invoice_no', `%${searchTerm.trim()}%`);
@@ -203,6 +272,8 @@ export const ReturnsPage: React.FC = () => {
           .filter((ii: any) => Number(ii.unit_price ?? 0) >= 0)
           .map((ii: any) => {
             const prod = Array.isArray(ii.products) ? ii.products[0] : ii.products;
+            const ppc = Number(prod?.pieces_per_carton ?? 1) || 1;
+            const sold = Number(ii.cartons ?? 0) * ppc + Number(ii.pieces ?? 0);
             return {
               id: ii.id, product_id: ii.product_id,
               product_name: prod?.name ?? 'Unknown',
@@ -211,7 +282,9 @@ export const ReturnsPage: React.FC = () => {
               pieces: Number(ii.pieces ?? 0),
               unit_price: Number(ii.unit_price ?? 0),
               total: Number(ii.total ?? 0),
-              pieces_per_carton: Number(prod?.pieces_per_carton ?? 1) || 1,
+              pieces_per_carton: ppc,
+              sold_pieces: sold,
+              remaining_pieces: sold,
             };
           });
         return {
@@ -222,21 +295,24 @@ export const ReturnsPage: React.FC = () => {
           created_at: inv.created_at,
           payment_status: inv.payment_status,
           items,
+          returned_before: false,
         };
       });
 
-      const ids = rows.map(r => r.id);
-      if (ids.length > 0) {
-        const { data: existing } = await supabase
-          .from('sales_returns')
-          .select('original_invoice_id')
-          .in('original_invoice_id', ids)
-          .neq('status', 'Cancelled');
-        const returned = new Set((existing ?? []).map((r: any) => r.original_invoice_id));
-        setInvoices(rows.filter(r => r.payment_status === 'cancelled' || !returned.has(r.id)));
-      } else {
-        setInvoices(rows);
+      // Take earlier returns/exchanges off each line. A bill stays available for more
+      // returns until every line has been returned in full.
+      const ppcByItemId = new Map<string, number>();
+      rows.forEach(r => r.items.forEach(i => ppcByItemId.set(i.id, i.pieces_per_carton)));
+      const returnedPieces = await loadReturnedPieces(rows.map(r => r.id), ppcByItemId);
+      for (const r of rows) {
+        for (const i of r.items) {
+          const already = returnedPieces.get(i.id) ?? 0;
+          if (already > 0) r.returned_before = true;
+          i.remaining_pieces = Math.max(0, i.sold_pieces - already);
+        }
+        r.items = r.items.filter(i => i.remaining_pieces > 0);
       }
+      setInvoices(rows.filter(r => r.payment_status === 'cancelled' || r.items.length > 0));
     }
     setSearchLoading(false);
   }, [searchTerm, searchDate, isAdmin]);
@@ -250,6 +326,17 @@ export const ReturnsPage: React.FC = () => {
     getSalespeople().then(setSalespeople).catch(() => {});
   }, []);
 
+  // Branch for the return record: returned stock goes back into the shop.
+  useEffect(() => {
+    supabase
+      .from('locations')
+      .select('id, name')
+      .eq('type', 'shop')
+      .order('created_at', { ascending: true })
+      .limit(1)
+      .then(({ data }) => { if (data && data[0]) setShopLocation(data[0] as { id: string; name: string }); });
+  }, []);
+
   useEffect(() => {
     if (returnType !== 'Exchange') return;
     getProducts().then(list => setProducts(list as any[]));
@@ -259,7 +346,7 @@ export const ReturnsPage: React.FC = () => {
   // cheque) — drives the credit-vs-cash split on a return, and the customer
   // record for the exchange credit-limit check.
   useEffect(() => {
-    if (!selectedInvoice) { setPaidSoFar(0); setReturnCustomer(null); return; }
+    if (!selectedInvoice) { setPaidSoFar(0); setCreditReleasedBefore(0); setReturnCustomer(null); return; }
     let cancelled = false;
 
     supabase
@@ -268,10 +355,25 @@ export const ReturnsPage: React.FC = () => {
       .eq('invoice_id', selectedInvoice.id)
       .then(({ data }) => {
         if (cancelled) return;
+        // Money the customer actually paid in. Earlier cash refunds (negative rows) are not
+        // "unpaid" — leave them out so each return is split against the same paid amount.
         const paid = ((data ?? []) as Array<{ amount: number; cheque_status: string | null }>)
-          .filter(p => p.cheque_status == null || p.cheque_status === 'completed')
+          .filter(p => Number(p.amount || 0) > 0 && (p.cheque_status == null || p.cheque_status === 'completed'))
           .reduce((s, p) => s + Number(p.amount || 0), 0);
         setPaidSoFar(paid);
+      });
+
+    supabase
+      .from('sales_returns')
+      .select('credit_adjustment')
+      .eq('original_invoice_id', selectedInvoice.id)
+      .eq('return_type', 'Return')
+      .neq('status', 'Cancelled')
+      .then(({ data }) => {
+        if (cancelled) return;
+        const released = ((data ?? []) as Array<{ credit_adjustment: number | null }>)
+          .reduce((sum, r) => sum + Math.max(0, -Number(r.credit_adjustment ?? 0)), 0);
+        setCreditReleasedBefore(released);
       });
 
     if (selectedInvoice.customer_id) {
@@ -295,6 +397,8 @@ export const ReturnsPage: React.FC = () => {
         id, return_number, original_invoice_id, return_type, reason,
         status, resolution_type, refund_amount, exchange_invoice_no,
         exchange_difference, settlement_type, credit_adjustment, returned_by, created_at,
+        old_bill_override,
+        location:locations(name),
         invoices!original_invoice_id(invoice_no, customer_id, customers(name))
       `)
       .order('created_at', { ascending: false })
@@ -309,6 +413,8 @@ export const ReturnsPage: React.FC = () => {
           original_invoice_no: inv?.invoice_no ?? '—',
           customer_name: cust?.name ?? 'Unknown',
           customer_id: inv?.customer_id ?? null,
+          branch: (Array.isArray(r.location) ? r.location[0] : r.location)?.name ?? null,
+          old_bill_override: !!r.old_bill_override,
           refund_amount: Number(r.refund_amount ?? 0),
           exchange_difference: r.exchange_difference != null ? Number(r.exchange_difference) : null,
           credit_adjustment: Number(r.credit_adjustment ?? 0),
@@ -324,24 +430,38 @@ export const ReturnsPage: React.FC = () => {
 
   function selectInvoice(inv: InvoiceRow) {
     setSelectedInvoice(inv); setReturnItems([]); setReplacements([]); setStep(2);
+    // Exchange bills link back to the bill the chain started from.
+    setRootInvoiceId(null);
+    resolveRootInvoiceId(inv.id).then(setRootInvoiceId).catch(() => setRootInvoiceId(inv.id));
   }
 
   function addReturnItem(ii: InvoiceItemRow) {
     if (returnItems.find(r => r.invoice_item_id === ii.id)) return;
+    const ppc = ii.pieces_per_carton || 1;
     setReturnItems(prev => [...prev, {
       invoice_item_id: ii.id, product_id: ii.product_id,
       product_name: ii.product_name, unit_price: ii.unit_price,
-      max_cartons: ii.cartons, max_pieces: ii.pieces,
-      pieces_per_carton: ii.pieces_per_carton,
-      return_cartons: ii.cartons, return_pieces: ii.pieces,
+      max_total_pieces: ii.remaining_pieces,
+      sold_pieces: ii.sold_pieces,
+      pieces_per_carton: ppc,
+      // Start with everything that is still returnable on this line.
+      return_cartons: Math.floor(ii.remaining_pieces / ppc),
+      return_pieces: ii.remaining_pieces % ppc,
     }]);
   }
 
   function updateReturnItem(id: string, field: 'return_cartons' | 'return_pieces', val: number) {
     setReturnItems(prev => prev.map(r => {
       if (r.invoice_item_id !== id) return r;
-      const max = field === 'return_cartons' ? r.max_cartons : r.max_pieces;
-      return { ...r, [field]: Math.max(0, Math.min(val, max)) };
+      const ppc = r.pieces_per_carton || 1;
+      const want = Math.max(0, Math.floor(val) || 0);
+      // Cartons and loose pieces share one cap: the quantity still left on the bill.
+      if (field === 'return_cartons') {
+        const room = Math.max(0, Math.floor((r.max_total_pieces - r.return_pieces) / ppc));
+        return { ...r, return_cartons: Math.min(want, room) };
+      }
+      const room = Math.max(0, r.max_total_pieces - r.return_cartons * ppc);
+      return { ...r, return_pieces: Math.min(want, room) };
     }));
   }
 
@@ -372,7 +492,7 @@ export const ReturnsPage: React.FC = () => {
 
   // Return settlement split: release credit against whatever part of the
   // original invoice is still unpaid, refund cash only for the rest.
-  const unpaidPortion = Math.max(0, (selectedInvoice?.total ?? 0) - paidSoFar);
+  const unpaidPortion = Math.max(0, (selectedInvoice?.total ?? 0) - paidSoFar - creditReleasedBefore);
   const creditPortion = Math.min(returnedValue, unpaidPortion);
   const cashPortion   = Math.max(0, returnedValue - creditPortion);
 
@@ -409,6 +529,19 @@ export const ReturnsPage: React.FC = () => {
     try {
       if (!selectedInvoice.customer_id) {
         throw new Error('This invoice has no customer assigned. Exchanges require a customer record.');
+      }
+
+      // Re-check what is still returnable right now (another return may have been saved since
+      // this bill was opened). Done BEFORE any stock or payment is touched.
+      const ppcByItemId = new Map(selectedInvoice.items.map(i => [i.id, i.pieces_per_carton] as [string, number]));
+      const alreadyReturned = await loadReturnedPieces([selectedInvoice.id], ppcByItemId);
+      for (const r of returnItems) {
+        const line = selectedInvoice.items.find(i => i.id === r.invoice_item_id);
+        const left = Math.max(0, (line?.sold_pieces ?? 0) - (alreadyReturned.get(r.invoice_item_id) ?? 0));
+        const asking = r.return_cartons * r.pieces_per_carton + r.return_pieces;
+        if (asking > left) {
+          throw new Error(`"${r.product_name}": only ${left} unit(s) left to return on this bill (you entered ${asking}). Reopen the bill to refresh.`);
+        }
       }
 
       if (returnType === 'Exchange') {
@@ -579,7 +712,12 @@ export const ReturnsPage: React.FC = () => {
           exchange_difference: returnType === 'Exchange' ? exchangeDiff : null,
           refund_amount: refundAmount,
           credit_adjustment: creditAdjustment,
-          returned_by: role.replace('_', ' '),
+          // Who (role), where (branch) and when (created_at) — Admin / POS Operator etc.
+          returned_by: roleLabel,
+          location_id: shopLocation?.id ?? null,
+          root_invoice_id: rootInvoiceId ?? selectedInvoice.id,
+          // Bill older than the normal staff window → only Admin/Accountant could do this.
+          old_bill_override: new Date(selectedInvoice.created_at) < startOfDayDaysAgo(STANDARD_RETURN_WINDOW_DAYS),
           salesperson_id: selectedSalespersonId || null,
           workflow_snapshot: {
             original_invoice_id: selectedInvoice.id,
@@ -791,7 +929,7 @@ export const ReturnsPage: React.FC = () => {
         <div>
           <h1 className="text-xl font-bold text-white">Returns & Exchanges</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            {isAdmin ? 'Viewing last 30 days' : 'Viewing last 10 days'}
+            {isAdmin ? `Bills from the last ${EXTENDED_RETURN_WINDOW_MONTHS} months can be returned` : `Bills from the last ${STANDARD_RETURN_WINDOW_DAYS} days can be returned`}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -869,6 +1007,7 @@ export const ReturnsPage: React.FC = () => {
                           <p className="text-sm font-bold font-mono text-white">{fmt(inv.total)}</p>
                           <div className="flex items-center gap-1.5 justify-end mt-0.5">
                             {isCancelled && <span className="text-[13px] uppercase tracking-wider text-red-500 font-bold">Cancelled</span>}
+                            {!isCancelled && inv.returned_before && <span className="text-[13px] uppercase tracking-wider text-amber-400 font-bold">Returned before</span>}
                             <p className="text-[13px] text-gray-600">{new Date(inv.created_at).toLocaleDateString()}</p>
                           </div>
                         </div>
@@ -963,7 +1102,8 @@ export const ReturnsPage: React.FC = () => {
                     <option value="" disabled>+ Select item to return</option>
                     {selectedInvoice.items.filter(ii => !returnItems.find(r => r.invoice_item_id === ii.id)).map(ii => (
                       <option key={ii.id} value={ii.id}>
-                        {ii.product_name} — {ii.cartons}c {ii.pieces}p @ {fmt(ii.unit_price)}
+                        {ii.product_name} — {Math.floor(ii.remaining_pieces / (ii.pieces_per_carton || 1))}c {ii.remaining_pieces % (ii.pieces_per_carton || 1)}p left
+                        {ii.remaining_pieces < ii.sold_pieces ? ` (of ${ii.sold_pieces} sold)` : ''} @ {fmt(ii.unit_price)}
                       </option>
                     ))}
                   </select>
@@ -981,13 +1121,13 @@ export const ReturnsPage: React.FC = () => {
                         <div className="flex items-center gap-2">
                           <div className="flex items-center gap-1">
                             <span className="text-[14px] text-gray-500">C</span>
-                            <input type="number" min={0} max={r.max_cartons} value={r.return_cartons}
+                            <input type="number" min={0} max={Math.floor(r.max_total_pieces / (r.pieces_per_carton || 1))} value={r.return_cartons}
                               onChange={e => updateReturnItem(r.invoice_item_id, 'return_cartons', parseInt(e.target.value) || 0)}
                               className="w-12 bg-[#1d222a] border border-[#2b313a] text-sm text-white rounded-lg px-2 py-1.5 outline-none text-center font-mono focus:border-primary/40" />
                           </div>
                           <div className="flex items-center gap-1">
                             <span className="text-[14px] text-gray-500">P</span>
-                            <input type="number" min={0} max={r.max_pieces} value={r.return_pieces}
+                            <input type="number" min={0} max={r.max_total_pieces} value={r.return_pieces}
                               onChange={e => updateReturnItem(r.invoice_item_id, 'return_pieces', parseInt(e.target.value) || 0)}
                               className="w-12 bg-[#1d222a] border border-[#2b313a] text-sm text-white rounded-lg px-2 py-1.5 outline-none text-center font-mono focus:border-primary/40" />
                           </div>
@@ -1274,7 +1414,7 @@ export const ReturnsPage: React.FC = () => {
                         ? `Loss ${fmt(Math.abs(ret.exchange_difference))}`
                         : fmt(ret.refund_amount)}
                     </p>
-                    <p className="text-[13px] text-gray-600">{new Date(ret.created_at).toLocaleDateString()}</p>
+                    <p className="text-[13px] text-gray-600">{fmtDateTime(ret.created_at)}</p>
                   </div>
                   {isExpanded ? <ChevronUp size={13} className="text-gray-500 shrink-0" /> : <ChevronDown size={13} className="text-gray-500 shrink-0" />}
                 </button>
@@ -1284,7 +1424,10 @@ export const ReturnsPage: React.FC = () => {
                     <div className="grid grid-cols-2 gap-3">
                       {[
                         { label: 'Invoice', value: ret.original_invoice_no, cls: 'text-white font-mono' },
-                        { label: 'Processed By', value: ret.returned_by, cls: 'text-white capitalize' },
+                        { label: 'Processed By', value: displayRole(ret.returned_by), cls: 'text-white' },
+                        ret.branch ? { label: 'Branch', value: ret.branch, cls: 'text-white' } : null,
+                        { label: 'Date & Time', value: fmtDateTime(ret.created_at), cls: 'text-white' },
+                        ret.old_bill_override ? { label: 'Old Bill', value: `Approved by ${displayRole(ret.returned_by)}`, cls: 'text-amber-400' } : null,
                         ret.exchange_invoice_no
                           ? { label: 'Exchange Invoice', value: ret.exchange_invoice_no, cls: 'text-blue-400 font-mono' }
                           : null,
