@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
 import { cancelInvoice } from '../../services/posService';
 import { getSalespeople, type Salesperson } from '../../services/salespersonService';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate, isClearedForReporting } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ExportBar } from './shared/ExportBar';
@@ -91,24 +92,26 @@ export const DailySalesReport: React.FC = () => {
   async function load() {
     setLoading(true);
     const { from, to } = getReportDateRange(period, customFrom, customTo);
-    const [paymentsRes, invoicesRes] = await Promise.all([
-      (() => {
+    // Both queries are paged: the API silently caps one response at 1000 rows, which
+    // made long ranges (e.g. 6 months) show only the most recent ~3 months.
+    const [paymentRows, invoiceRows] = await Promise.all([
+      fetchAllRows<PaymentRow>((lo, hi) => {
         let q = supabase.from('payments').select('invoice_id, method, bank_name, amount, paid_at, reference, payment_type, cheque_status');
         if (from) q = q.gte('paid_at', from);
         if (to)   q = q.lte('paid_at', to);
-        return q;
-      })(),
-      (() => {
+        return q.order('paid_at', { ascending: false }).order('id').range(lo, hi);
+      }).catch(() => [] as PaymentRow[]),
+      fetchAllRows<InvoiceRow>((lo, hi) => {
         let q = supabase
           .from('invoices')
           .select('id, invoice_no, subtotal, discount, total, mode, payment_status, created_at, salesperson_name, notes, salesperson:salespeople(id, name), customers(name)');
         if (from) q = q.gte('created_at', from);
         if (to)   q = q.lte('created_at', to);
-        return q.order('created_at', { ascending: false });
-      })(),
+        return q.order('created_at', { ascending: false }).order('id').range(lo, hi);
+      }).catch(() => [] as InvoiceRow[]),
     ]);
-    setPayments((paymentsRes.data ?? []) as PaymentRow[]);
-    const invs = (invoicesRes.data ?? []) as unknown as InvoiceRow[];
+    setPayments(paymentRows);
+    const invs = invoiceRows;
     setAllInvoices(invs);
     setCreditInvoices(invs.filter(i => i.payment_status === 'unpaid' || i.payment_status === 'partial'));
     setLoading(false);

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ReportTable } from './shared/ReportTable';
@@ -28,9 +29,13 @@ export const BatchProfitReport: React.FC = () => {
       if (to)   shipmentsQ = shipmentsQ.lte('arrived_at', to);
       const { data: shipments } = await shipmentsQ;
 
-      const { data: rawItems } = await supabase
-        .from('invoice_items')
-        .select('product_id, total, cartons, pieces, products(pieces_per_carton), invoices(payment_status)');
+      const rawItems = await fetchAllRows<any>((lo, hi) =>
+        supabase
+          .from('invoice_items')
+          .select('product_id, total, cartons, pieces, products(pieces_per_carton), invoices(payment_status)')
+          .order('id')
+          .range(lo, hi)
+      ).catch(() => [] as any[]);
       const items = (rawItems || []).filter(i => (i.invoices as any)?.payment_status !== 'cancelled');
 
       // This is a complex calculation since invoice items aren't directly linked to batches

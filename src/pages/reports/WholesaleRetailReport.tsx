@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -18,16 +19,18 @@ export const WholesaleRetailReport: React.FC = () => {
   useEffect(() => {
     async function load() {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
-      let q = supabase
-        .from('invoices')
-        .select('mode, subtotal, discount, total')
-        .neq('payment_status', 'cancelled');
-      if (from) q = q.gte('created_at', from);
-      if (to)   q = q.lte('created_at', to);
-      const { data } = await q;
+      const data = await fetchAllRows<{ mode: string | null; subtotal: number; discount: number; total: number }>((lo, hi) => {
+        let q = supabase
+          .from('invoices')
+          .select('mode, subtotal, discount, total')
+          .neq('payment_status', 'cancelled');
+        if (from) q = q.gte('created_at', from);
+        if (to)   q = q.lte('created_at', to);
+        return q.order('id').range(lo, hi);
+      }).catch(() => []);
 
       const map: Record<string, ModeRow> = {};
-      for (const inv of data ?? []) {
+      for (const inv of data) {
         const key = inv.mode ?? 'retail';
         if (!map[key]) map[key] = { mode: key, count: 0, subtotal: 0, discount: 0, total: 0, avgInvoice: 0 };
         map[key].count++;

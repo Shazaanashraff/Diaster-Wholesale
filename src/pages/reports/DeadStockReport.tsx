@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtDate } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -23,24 +24,30 @@ export const DeadStockReport: React.FC = () => {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
 
       // Get all products currently in shop stock
-      const { data: batches } = await supabase
-        .from('stock_batches')
-        .select('product_id, cartons, loose_pieces, received_at, products(name, item_code, pieces_per_carton), locations(type)')
-        .eq('locations.type', 'shop');
+      const batches = await fetchAllRows<any>((lo, hi) =>
+        supabase
+          .from('stock_batches')
+          .select('product_id, cartons, loose_pieces, received_at, products(name, item_code, pieces_per_carton), locations(type)')
+          .eq('locations.type', 'shop')
+          .order('id')
+          .range(lo, hi)
+      ).catch(() => [] as any[]);
 
       // Get product_ids that had sales in the period. Exclude exchange return
       // credit lines (negative unit_price) — a returned item coming back is not
       // a sale and must not rescue a product from the dead-stock list.
-      let soldQ = supabase.from('invoice_items').select('product_id').gte('unit_price', 0);
-      if (from) soldQ = soldQ.gte('created_at', from);
-      if (to)   soldQ = soldQ.lte('created_at', to);
-      const { data: soldItems } = await soldQ;
+      const soldItems = await fetchAllRows<{ product_id: string }>((lo, hi) => {
+        let soldQ = supabase.from('invoice_items').select('product_id').gte('unit_price', 0);
+        if (from) soldQ = soldQ.gte('created_at', from);
+        if (to)   soldQ = soldQ.lte('created_at', to);
+        return soldQ.order('id').range(lo, hi);
+      }).catch(() => [] as { product_id: string }[]);
       const soldIds = new Set((soldItems ?? []).map((s: any) => s.product_id));
 
       const now = Date.now();
       const map: Record<string, DeadRow> = {};
 
-      for (const b of (batches ?? []) as any[]) {
+      for (const b of batches) {
         if (b.locations?.type !== 'shop') continue;
         const pid = b.product_id;
         if (soldIds.has(pid)) continue; // had sales → not dead

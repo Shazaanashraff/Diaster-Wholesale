@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -29,15 +30,20 @@ export const CashFlowReport: React.FC = () => {
     async function load() {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
       
-      const [payments, expenses] = await Promise.all([
-        supabase.from('payments').select('amount, created_at, method, payment_type').gte('created_at', from || '').lte('created_at', to || ''),
-        supabase.from('expenses').select('amount, created_at').gte('created_at', from || '').lte('created_at', to || '')
+      // Paged: one API response is capped at 1000 rows.
+      const [paymentRows, expenseRows] = await Promise.all([
+        fetchAllRows<any>((lo, hi) =>
+          supabase.from('payments').select('amount, created_at, method, payment_type').gte('created_at', from || '').lte('created_at', to || '').order('created_at', { ascending: false }).order('id').range(lo, hi)
+        ).catch(() => [] as any[]),
+        fetchAllRows<any>((lo, hi) =>
+          supabase.from('expenses').select('amount, created_at').gte('created_at', from || '').lte('created_at', to || '').order('created_at', { ascending: false }).order('id').range(lo, hi)
+        ).catch(() => [] as any[]),
       ]);
 
       // Manual balance adjustments are a ledger correction, not real cash movement.
-      const realPayments = (payments.data || []).filter(p => p.payment_type !== 'manual_adjustment');
+      const realPayments = paymentRows.filter(p => p.payment_type !== 'manual_adjustment');
       const inData: CashFlowTransaction[] = realPayments.map(p => ({ ...p, type: 'IN', label: 'Sales Receipt' } as CashFlowTransaction));
-      const outData: CashFlowTransaction[] = (expenses.data || []).map(e => ({ ...e, type: 'OUT', label: 'Expense' } as CashFlowTransaction));
+      const outData: CashFlowTransaction[] = expenseRows.map((e: any) => ({ ...e, type: 'OUT', label: 'Expense' } as CashFlowTransaction));
 
       const all = [...inData, ...outData].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
       

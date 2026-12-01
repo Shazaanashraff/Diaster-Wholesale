@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
 import { getProducts } from '../../services/productService';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, signedSaleUnits } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { Loader2, TrendingUp } from 'lucide-react';
@@ -19,17 +20,18 @@ export const FastMovingReport: React.FC = () => {
 
       const [prods, itemsRes] = await Promise.all([
         getProducts(),
-        (() => {
+        // Paged: one API response is capped at 1000 rows.
+        fetchAllRows<any>((lo, hi) => {
           let q = supabase.from('invoice_items').select('product_id, cartons, pieces, unit_price, products(pieces_per_carton)');
           if (from) q = q.gte('created_at', from);
           if (to)   q = q.lte('created_at', to);
-          return q;
-        })(),
+          return q.order('id').range(lo, hi);
+        }).catch(() => [] as any[]),
       ]);
 
       const days = from && to ? Math.max(1, (new Date(to).getTime() - new Date(from).getTime()) / 86400000) : 30;
       const unitMap: Record<string, number> = {};
-      for (const item of (itemsRes.data ?? [])) {
+      for (const item of itemsRes) {
         const ppc = (item.products as any)?.pieces_per_carton || 1;
         // Nets out exchange return credit lines instead of counting them as sales.
         const units = signedSaleUnits(item.cartons * ppc + item.pieces, (item as any).unit_price);

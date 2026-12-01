@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate, isClearedForReporting } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ExportBar } from './shared/ExportBar';
@@ -90,16 +91,17 @@ export const DailyFinanceReport: React.FC<DailyFinanceReportProps> = ({
   const load = useCallback(async () => {
     setLoading(true);
     const { from, to } = getReportDateRange(period, customFrom, customTo);
-    const [pRes, eRes, oRes, invRes] = await Promise.all([
-      (() => { let q = supabase.from('payments').select('invoice_id, method, bank_name, amount, paid_at, reference, payment_type, cheque_status'); if (from) q = q.gte('paid_at', from); if (to) q = q.lte('paid_at', to); return q; })(),
-      (() => { let q = supabase.from('expenses').select('id, category, description, amount, method, created_at').order('created_at', { ascending: false }); if (from) q = q.gte('created_at', from); if (to) q = q.lte('created_at', to); return q; })(),
-      (() => { let q = supabase.from('other_income').select('id, source_type, amount, method, notes, created_at').order('created_at', { ascending: false }); if (from) q = q.gte('created_at', from); if (to) q = q.lte('created_at', to); return q; })(),
-      (() => { let q = supabase.from('invoices').select('id, total, payment_status').in('payment_status', ['unpaid', 'partial']); if (from) q = q.gte('created_at', from); if (to) q = q.lte('created_at', to); return q; })(),
+    // Paged: one API response is capped at 1000 rows.
+    const [pRows, eRows, oRows, invRows] = await Promise.all([
+      fetchAllRows<PaymentRow>((lo, hi) => { let q = supabase.from('payments').select('invoice_id, method, bank_name, amount, paid_at, reference, payment_type, cheque_status'); if (from) q = q.gte('paid_at', from); if (to) q = q.lte('paid_at', to); return q.order('paid_at', { ascending: false }).order('id').range(lo, hi); }).catch(() => [] as PaymentRow[]),
+      fetchAllRows<ExpenseRow>((lo, hi) => { let q = supabase.from('expenses').select('id, category, description, amount, method, created_at'); if (from) q = q.gte('created_at', from); if (to) q = q.lte('created_at', to); return q.order('created_at', { ascending: false }).order('id').range(lo, hi); }).catch(() => [] as ExpenseRow[]),
+      fetchAllRows<OtherIncRow>((lo, hi) => { let q = supabase.from('other_income').select('id, source_type, amount, method, notes, created_at'); if (from) q = q.gte('created_at', from); if (to) q = q.lte('created_at', to); return q.order('created_at', { ascending: false }).order('id').range(lo, hi); }).catch(() => [] as OtherIncRow[]),
+      fetchAllRows<CreditInvoiceRow>((lo, hi) => { let q = supabase.from('invoices').select('id, total, payment_status').in('payment_status', ['unpaid', 'partial']); if (from) q = q.gte('created_at', from); if (to) q = q.lte('created_at', to); return q.order('id').range(lo, hi); }).catch(() => [] as CreditInvoiceRow[]),
     ]);
-    setPayments((pRes.data ?? []) as PaymentRow[]);
-    setExpenses((eRes.data ?? []) as ExpenseRow[]);
-    setOtherInc((oRes.data ?? []) as OtherIncRow[]);
-    setCreditInvoices((invRes.data ?? []) as CreditInvoiceRow[]);
+    setPayments(pRows);
+    setExpenses(eRows);
+    setOtherInc(oRows);
+    setCreditInvoices(invRows);
     setLoading(false);
   }, [period, customFrom, customTo]);
 

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -17,15 +18,16 @@ export const ExpenseReport: React.FC = () => {
     async function load() {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
       
-      let query = supabase
-        .from('expenses')
-        .select('id, amount, category, description, notes, reference, created_at, location_id')
-        .order('created_at', { ascending: false });
-      if (from) query = query.gte('created_at', from);
-      if (to) query = query.lte('created_at', to);
-
-      const { data: res } = await query;
-      setData(res || []);
+      // Paged: one API response is capped at 1000 rows.
+      const res = await fetchAllRows<any>((lo, hi) => {
+        let query = supabase
+          .from('expenses')
+          .select('id, amount, category, description, notes, reference, created_at, location_id');
+        if (from) query = query.gte('created_at', from);
+        if (to) query = query.lte('created_at', to);
+        return query.order('created_at', { ascending: false }).order('id').range(lo, hi);
+      }).catch(() => [] as any[]);
+      setData(res);
     }
     load();
   }, [period, customFrom, customTo]);
