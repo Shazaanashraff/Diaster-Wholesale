@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -29,24 +30,26 @@ export const SalesReturnReport: React.FC = () => {
     async function load() {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
 
-      let query = supabase
-        .from('sales_returns')
-        .select(`
-          id, reason, return_type, refund_amount, created_at,
-          invoices!original_invoice_id(invoice_no),
-          sales_return_items(product_name, return_cartons, return_pieces)
-        `)
-        .order('created_at', { ascending: false });
-
-      if (from) query = query.gte('created_at', from);
-      if (to) query = query.lte('created_at', to);
-
-      const { data: res } = await query;
-      if (!res) { setData([]); return; }
+      // Paged: one API response is capped at 1000 rows.
+      let res: any[];
+      try {
+        res = await fetchAllRows<any>((lo, hi) => {
+          let query = supabase
+            .from('sales_returns')
+            .select(`
+              id, reason, return_type, refund_amount, created_at,
+              invoices!original_invoice_id(invoice_no),
+              sales_return_items(product_name, return_cartons, return_pieces)
+            `);
+          if (from) query = query.gte('created_at', from);
+          if (to) query = query.lte('created_at', to);
+          return query.order('created_at', { ascending: false }).order('id').range(lo, hi);
+        });
+      } catch { setData([]); return; }
 
       // Flatten: one row per return item
       const rows: ReturnRow[] = [];
-      for (const ret of res as any[]) {
+      for (const ret of res) {
         const inv = Array.isArray(ret.invoices) ? ret.invoices[0] : ret.invoices;
         const items: any[] = ret.sales_return_items ?? [];
         if (items.length === 0) {

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Search } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, signedSaleUnits } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -17,17 +18,18 @@ export const SalesByProductReport: React.FC = () => {
     async function load() {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
       
-      let query = supabase
-        .from('invoice_items')
-        .select('product_id, total, cartons, pieces, unit_price, products(name, pieces_per_carton, cost_price), invoices(payment_status, subtotal, discount)');
-
-      if (from) query = query.gte('created_at', from);
-      if (to) query = query.lte('created_at', to);
-
-      const { data: items } = await query;
+      // Paged: one API response is capped at 1000 rows.
+      const items = await fetchAllRows<any>((lo, hi) => {
+        let query = supabase
+          .from('invoice_items')
+          .select('product_id, total, cartons, pieces, unit_price, products(name, pieces_per_carton, cost_price), invoices(payment_status, subtotal, discount)');
+        if (from) query = query.gte('created_at', from);
+        if (to) query = query.lte('created_at', to);
+        return query.order('id').range(lo, hi);
+      }).catch(() => [] as any[]);
 
       const map: Record<string, any> = {};
-      (items || []).forEach(item => {
+      items.forEach(item => {
         const inv = item.invoices as any;
         if (!inv || inv.payment_status === 'cancelled') return;
 

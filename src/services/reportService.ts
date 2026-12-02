@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { fetchAllRows } from '../lib/fetchAllRows';
 import { PRODUCT_STOCK_COLUMNS } from './inventoryService';
 import { signedSaleUnits, colomboTodayKey, colomboEndOfDayIso } from '../utils/reportUtils';
 
@@ -58,25 +59,30 @@ export interface ProfitExpensePoint {
 
 /** 1.1 Profit & Loss Report */
 export const getProfitAndLoss = async (from?: string, to?: string) => {
-  let invQuery = supabase.from('invoices').select('total, subtotal, discount, payment_status, created_at');
-  let expQuery = supabase.from('expenses').select('amount, created_at');
-  let itemQuery = supabase.from('invoice_items').select('total, cartons, pieces, products(pieces_per_carton, cost_price), product_id, invoice_id, created_at, invoices(payment_status)');
-  if (from) {
-    invQuery = invQuery.gte('created_at', from);
-    expQuery = expQuery.gte('created_at', from);
-    itemQuery = itemQuery.gte('created_at', from);
-  }
-  if (to) {
-    invQuery = invQuery.lte('created_at', to);
-    expQuery = expQuery.lte('created_at', to);
-    itemQuery = itemQuery.lte('created_at', to);
-  }
-
-  const [invRes, expRes, itemRes] = await Promise.all([invQuery, expQuery, itemQuery]);
-
-  const invoices = invRes.data || [];
-  const expenses = expRes.data || [];
-  const items = itemRes.data || [];
+  // Each query is paged: one API response is capped at 1000 rows, which would
+  // silently drop everything older than the latest ~1000 rows on long ranges.
+  type InvRow = { total: number; subtotal: number; discount: number; payment_status: string; created_at: string };
+  type ExpRow = { amount: number; created_at: string };
+  const [invoices, expenses, items] = await Promise.all([
+    fetchAllRows<InvRow>((lo, hi) => {
+      let q = supabase.from('invoices').select('total, subtotal, discount, payment_status, created_at');
+      if (from) q = q.gte('created_at', from);
+      if (to) q = q.lte('created_at', to);
+      return q.order('id').range(lo, hi);
+    }),
+    fetchAllRows<ExpRow>((lo, hi) => {
+      let q = supabase.from('expenses').select('amount, created_at');
+      if (from) q = q.gte('created_at', from);
+      if (to) q = q.lte('created_at', to);
+      return q.order('id').range(lo, hi);
+    }),
+    fetchAllRows<any>((lo, hi) => {
+      let q = supabase.from('invoice_items').select('total, cartons, pieces, products(pieces_per_carton, cost_price), product_id, invoice_id, created_at, invoices(payment_status)');
+      if (from) q = q.gte('created_at', from);
+      if (to) q = q.lte('created_at', to);
+      return q.order('id').range(lo, hi);
+    }),
+  ]);
 
   const revenue = invoices
     .filter(i => i.payment_status === 'paid' || i.payment_status === 'partial')
@@ -105,17 +111,17 @@ export const getProfitAndLoss = async (from?: string, to?: string) => {
 
 /** 1.2 Sales Profit Report */
 export const getSalesProfitReport = async (from?: string, to?: string) => {
-  let query = supabase
-    .from('invoice_items')
-    .select('invoice_id, product_id, cartons, pieces, unit_price, total, created_at, products(name, pieces_per_carton, cost_price), invoices(invoice_no, payment_status, salesperson_id, salesperson_name, subtotal, discount, salesperson:salespeople(name))');
+  // Paged: one API response is capped at 1000 rows.
+  const data = await fetchAllRows<any>((lo, hi) => {
+    let query = supabase
+      .from('invoice_items')
+      .select('invoice_id, product_id, cartons, pieces, unit_price, total, created_at, products(name, pieces_per_carton, cost_price), invoices(invoice_no, payment_status, salesperson_id, salesperson_name, subtotal, discount, salesperson:salespeople(name))');
+    if (from) query = query.gte('created_at', from);
+    if (to) query = query.lte('created_at', to);
+    return query.order('created_at', { ascending: false }).order('id').range(lo, hi);
+  });
 
-  if (from) query = query.gte('created_at', from);
-  if (to) query = query.lte('created_at', to);
-
-  const { data, error } = await query;
-  if (error) throw error;
-
-  return (data || [])
+  return data
     .filter(item => (item.invoices as { payment_status?: string } | null)?.payment_status !== 'cancelled')
     .map(item => {
     const prod = item.products as { name?: string; pieces_per_carton?: number; cost_price?: number } | null;

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate, signedSaleUnits } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ExportBar } from './shared/ExportBar';
@@ -62,14 +63,15 @@ export const SalesByPersonReport: React.FC = () => {
     setLoading(true);
     const { from, to } = getReportDateRange(period, customFrom, customTo);
 
-    let q = supabase
-      .from('invoice_items')
-      .select('unit_price, total, cartons, pieces, products(pieces_per_carton, cost_price), invoices(id, invoice_no, total, payment_status, mode, created_at, salesperson_id, salesperson_name, salesperson:salespeople(id, name), customers(name))');
-    if (from) q = q.gte('created_at', from);
-    if (to)   q = q.lte('created_at', to);
-
-    const { data } = await q;
-    const items = (data ?? []) as unknown as ItemRow[];
+    // Paged: one API response is capped at 1000 rows, far fewer than a long range holds.
+    const items = await fetchAllRows<ItemRow>((lo, hi) => {
+      let q = supabase
+        .from('invoice_items')
+        .select('unit_price, total, cartons, pieces, products(pieces_per_carton, cost_price), invoices(id, invoice_no, total, payment_status, mode, created_at, salesperson_id, salesperson_name, salesperson:salespeople(id, name), customers(name))');
+      if (from) q = q.gte('created_at', from);
+      if (to)   q = q.lte('created_at', to);
+      return q.order('created_at', { ascending: false }).order('id').range(lo, hi);
+    }).catch(() => [] as ItemRow[]);
 
     // Aggregate per invoice then per salesperson
     const invoiceMap = new Map<string, { summary: InvoiceSummary; personKey: string; personName: string }>();

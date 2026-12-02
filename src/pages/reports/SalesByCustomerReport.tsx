@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -17,18 +18,19 @@ export const SalesByCustomerReport: React.FC = () => {
     async function load() {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
       
-      let query = supabase
-        .from('invoices')
-        .select('customer_id, total, customers(name, type, outstanding_balance)')
-        .in('payment_status', ['paid', 'partial']);
-
-      if (from) query = query.gte('created_at', from);
-      if (to) query = query.lte('created_at', to);
-
-      const { data: res } = await query;
+      // Paged: one API response is capped at 1000 rows.
+      const res = await fetchAllRows<any>((lo, hi) => {
+        let query = supabase
+          .from('invoices')
+          .select('customer_id, total, customers(name, type, outstanding_balance)')
+          .in('payment_status', ['paid', 'partial']);
+        if (from) query = query.gte('created_at', from);
+        if (to) query = query.lte('created_at', to);
+        return query.order('id').range(lo, hi);
+      }).catch(() => [] as any[]);
 
       const map: Record<string, any> = {};
-      (res || []).forEach(inv => {
+      res.forEach(inv => {
         const id = inv.customer_id;
         if (!map[id]) {
           map[id] = { 

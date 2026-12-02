@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ReportTable } from './shared/ReportTable';
@@ -29,32 +30,34 @@ export const PurchaseHistoryReport: React.FC = () => {
       setLoading(true);
       const { from, to } = getReportDateRange(period, customFrom, customTo);
 
-      let query = supabase
-        .from('purchases')
-        .select(`
-          reference,
-          status,
-          exchange_rate,
-          total_rmb,
-          total_lkr,
-          created_at,
-          suppliers ( name ),
-          purchase_costs ( amount_lkr )
-        `)
-        .order('created_at', { ascending: false });
-
-      if (from) query = query.gte('created_at', from);
-      if (to)   query = query.lte('created_at', to);
-
-      const { data: rows, error } = await query;
-      if (error) {
-        console.error('Failed to load purchase history:', error.message);
+      let rows: any[];
+      try {
+        // Paged: one API response is capped at 1000 rows.
+        rows = await fetchAllRows<any>((lo, hi) => {
+          let query = supabase
+            .from('purchases')
+            .select(`
+              reference,
+              status,
+              exchange_rate,
+              total_rmb,
+              total_lkr,
+              created_at,
+              suppliers ( name ),
+              purchase_costs ( amount_lkr )
+            `);
+          if (from) query = query.gte('created_at', from);
+          if (to)   query = query.lte('created_at', to);
+          return query.order('created_at', { ascending: false }).order('id').range(lo, hi);
+        });
+      } catch (e) {
+        console.error('Failed to load purchase history:', e instanceof Error ? e.message : e);
         setData([]);
         setLoading(false);
         return;
       }
 
-      const mapped: PurchaseRow[] = (rows ?? []).map((r: any) => {
+      const mapped: PurchaseRow[] = rows.map((r: any) => {
         const additionalCosts = (r.purchase_costs ?? []).reduce(
           (sum: number, c: any) => sum + Number(c.amount_lkr ?? 0),
           0

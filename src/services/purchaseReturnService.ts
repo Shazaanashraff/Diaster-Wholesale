@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { fetchAllRows } from '../lib/fetchAllRows';
 import type {
   SupplierReturn, SupplierReturnItem,
   OtherIncome, OtherIncomeSource,
@@ -238,15 +239,15 @@ export async function recordExchangeRefund(data: {
 // ── Other Income ────────────────────────────────────────────────────────────────
 
 export async function getOtherIncome(filters?: { from?: string; to?: string }): Promise<OtherIncome[]> {
-  let q = supabase
-    .from('other_income')
-    .select('*, suppliers(name)')
-    .order('created_at', { ascending: false });
-  if (filters?.from) q = q.gte('created_at', filters.from);
-  if (filters?.to)   q = q.lte('created_at', filters.to);
-  const { data, error } = await q;
-  if (error) throw new Error(error.message);
-  return (data ?? []) as OtherIncome[];
+  // Paged: one API response is capped at 1000 rows.
+  return fetchAllRows<OtherIncome>((lo, hi) => {
+    let q = supabase
+      .from('other_income')
+      .select('*, suppliers(name)');
+    if (filters?.from) q = q.gte('created_at', filters.from);
+    if (filters?.to)   q = q.lte('created_at', filters.to);
+    return q.order('created_at', { ascending: false }).order('id').range(lo, hi);
+  });
 }
 
 export async function createOtherIncome(data: {

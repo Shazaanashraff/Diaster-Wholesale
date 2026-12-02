@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, signedSaleUnits } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
@@ -23,28 +24,29 @@ export const InventoryMovementReport: React.FC = () => {
     async function load() {
       const { from, to } = getReportDateRange(period, customFrom, customTo);
 
-      const [receivedRes, soldRes] = await Promise.all([
-        (() => {
+      // Paged: one API response is capped at 1000 rows.
+      const [receivedRows, soldRows] = await Promise.all([
+        fetchAllRows<any>((lo, hi) => {
           let q = supabase
             .from('stock_batches')
             .select('product_id, cartons, loose_pieces, products(name, item_code, pieces_per_carton)');
           if (from) q = q.gte('received_at', from);
           if (to)   q = q.lte('received_at', to);
-          return q;
-        })(),
-        (() => {
+          return q.order('id').range(lo, hi);
+        }).catch(() => [] as any[]),
+        fetchAllRows<any>((lo, hi) => {
           let q = supabase
             .from('invoice_items')
             .select('product_id, cartons, pieces, unit_price, products(name, item_code, pieces_per_carton)');
           if (from) q = q.gte('created_at', from);
           if (to)   q = q.lte('created_at', to);
-          return q;
-        })(),
+          return q.order('id').range(lo, hi);
+        }).catch(() => [] as any[]),
       ]);
 
       const map: Record<string, MovementRow> = {};
 
-      for (const b of (receivedRes.data ?? []) as any[]) {
+      for (const b of receivedRows) {
         const pid  = b.product_id;
         const ppc  = b.products?.pieces_per_carton || 1;
         const pcs  = b.cartons * ppc + b.loose_pieces;
@@ -52,7 +54,7 @@ export const InventoryMovementReport: React.FC = () => {
         map[pid].received += pcs;
       }
 
-      for (const s of (soldRes.data ?? []) as any[]) {
+      for (const s of soldRows) {
         const pid  = s.product_id;
         const ppc  = s.products?.pieces_per_carton || 1;
         // Exchange return credit lines (negative unit_price) are goods coming

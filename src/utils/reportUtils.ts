@@ -2,7 +2,7 @@
 // Diastar ERP — Report Utilities
 // ============================================================
 
-export type ReportPeriod = 'today' | 'week' | 'month' | 'quarter' | 'year' | 'all' | 'custom';
+export type ReportPeriod = 'today' | 'week' | 'month' | 'quarter' | 'year' | 'last6months' | 'custom';
 
 export const PERIOD_LABELS: Record<ReportPeriod, string> = {
   today: 'Today',
@@ -10,7 +10,7 @@ export const PERIOD_LABELS: Record<ReportPeriod, string> = {
   month: 'This Month',
   quarter: 'This Quarter',
   year: 'This Year',
-  all: 'All Time',
+  last6months: 'Last 6 Months',
   custom: 'Custom Range',
 };
 
@@ -51,7 +51,13 @@ export function getReportDateRange(
       const to = customTo ? new Date(customTo + 'T23:59:59').toISOString() : null;
       return { from, to };
     }
-    case 'all':
+    case 'last6months': {
+      // Full 6 calendar months back from today, from the start of that day.
+      const s = new Date(now);
+      s.setMonth(s.getMonth() - 6);
+      s.setHours(0, 0, 0, 0);
+      return { from: s.toISOString(), to: now.toISOString() };
+    }
     default:
       return { from: null, to: null };
   }

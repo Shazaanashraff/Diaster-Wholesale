@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { fetchAllRows } from '../../lib/fetchAllRows';
 import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate } from '../../utils/reportUtils';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ExportBar } from './shared/ExportBar';
@@ -34,14 +35,16 @@ export const InvoiceReport: React.FC = () => {
     async function load() {
       setLoading(true);
       const { from, to } = getReportDateRange(period, customFrom, customTo);
-      let q = supabase
-        .from('invoices')
-        .select('id, invoice_no, mode, payment_status, subtotal, discount, total, created_at, customers(name), salesperson:salespeople(name), salesperson_name')
-        .order('created_at', { ascending: false });
-      if (from) q = q.gte('created_at', from);
-      if (to)   q = q.lte('created_at', to);
-      const { data: rows } = await q;
-      setData((rows ?? []) as unknown as InvRow[]);
+      // Paged: one API response is capped at 1000 rows.
+      const rows = await fetchAllRows<InvRow>((lo, hi) => {
+        let q = supabase
+          .from('invoices')
+          .select('id, invoice_no, mode, payment_status, subtotal, discount, total, created_at, customers(name), salesperson:salespeople(name), salesperson_name');
+        if (from) q = q.gte('created_at', from);
+        if (to)   q = q.lte('created_at', to);
+        return q.order('created_at', { ascending: false }).order('id').range(lo, hi);
+      }).catch(() => [] as InvRow[]);
+      setData(rows);
       setLoading(false);
     }
     load();

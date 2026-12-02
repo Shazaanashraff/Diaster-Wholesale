@@ -14,7 +14,7 @@ interface CreditRow {
 }
 
 export const CreditReport: React.FC = () => {
-  const [period, setPeriod] = useState<ReportPeriod>('all');
+  const [period, setPeriod] = useState<ReportPeriod>('last6months');
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
   const [rows, setRows] = useState<CreditRow[]>([]);

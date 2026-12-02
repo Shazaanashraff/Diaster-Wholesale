@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { fetchAllRows } from '../lib/fetchAllRows';
 import type { Expense } from '../types';
 
 // ── Expense Categories ─────────────────────────────────────────────────────────
@@ -21,18 +22,16 @@ export async function getExpenses(filters?: {
   from?: string;
   to?: string;
 }): Promise<Expense[]> {
-  let q = supabase
-    .from('expenses')
-    .select(`${EXPENSE_COLUMNS}, locations(name)`)
-    .order('created_at', { ascending: false });
-
-  if (filters?.category) q = q.eq('category', filters.category);
-  if (filters?.from) q = q.gte('created_at', filters.from);
-  if (filters?.to) q = q.lte('created_at', filters.to);
-
-  const { data, error } = await q;
-  if (error) throw new Error(error.message);
-  return (data ?? []) as unknown as Expense[];
+  // Paged: one API response is capped at 1000 rows.
+  return fetchAllRows<Expense>((lo, hi) => {
+    let q = supabase
+      .from('expenses')
+      .select(`${EXPENSE_COLUMNS}, locations(name)`);
+    if (filters?.category) q = q.eq('category', filters.category);
+    if (filters?.from) q = q.gte('created_at', filters.from);
+    if (filters?.to) q = q.lte('created_at', filters.to);
+    return q.order('created_at', { ascending: false }).order('id').range(lo, hi);
+  });
 }
 
 // ── Total company cash (expenses in - income) — simplified ───────────────────
