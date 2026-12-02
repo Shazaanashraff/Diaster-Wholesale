@@ -29,7 +29,9 @@ export const ProfitLossReport: React.FC = () => {
   if (loading) return <ReportSkeleton kpis={4} rows={5} />;
 
   const rows = [
-    ['Total Revenue', fmtCurrency(data.revenue)],
+    ['Gross Sales (cash, online & credit)', fmtCurrency(data.grossSales)],
+    ['Less: Returns', fmtCurrency(-data.returns)],
+    ['Total Revenue (Net Sales)', fmtCurrency(data.revenue)],
     ['Cost of Goods Sold (COGS)', fmtCurrency(data.cogs)],
     ['Gross Profit', fmtCurrency(data.grossProfit)],
     ['Operating Expenses', fmtCurrency(data.expenses)],

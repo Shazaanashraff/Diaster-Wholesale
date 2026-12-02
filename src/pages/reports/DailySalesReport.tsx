@@ -4,7 +4,8 @@ import { cancelInvoice } from '../../services/posService';
 import { getSalespeople, type Salesperson } from '../../services/salespersonService';
 import { BillReturnHistory } from '../../components/BillReturnHistory';
 import { fetchAllRows } from '../../lib/fetchAllRows';
-import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate, isClearedForReporting } from '../../utils/reportUtils';
+import { type ReportPeriod, getReportDateRange, fmtCurrency, fmtDate, isClearedForReporting, isSaleInvoice, sumSalesRevenue } from '../../utils/reportUtils';
+import { getReturnsAdjustment } from '../../services/reportService';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ExportBar } from './shared/ExportBar';
 import { ReportKPICard } from './shared/ReportKPICard';
@@ -69,6 +70,7 @@ export const DailySalesReport: React.FC = () => {
   const [payments, setPayments] = useState<PaymentRow[]>([]);
   const [creditInvoices, setCreditInvoices] = useState<InvoiceRow[]>([]);
   const [allInvoices, setAllInvoices] = useState<InvoiceRow[]>([]);
+  const [returnsAdj, setReturnsAdj] = useState({ revenue: 0, cogs: 0, count: 0 });
   const [searchQuery, setSearchQuery] = useState('');
   const [cancelTarget, setCancelTarget] = useState<InvoiceRow | null>(null);
   const [cancelReason, setCancelReason] = useState('');
@@ -95,7 +97,7 @@ export const DailySalesReport: React.FC = () => {
     const { from, to } = getReportDateRange(period, customFrom, customTo);
     // Both queries are paged: the API silently caps one response at 1000 rows, which
     // made long ranges (e.g. 6 months) show only the most recent ~3 months.
-    const [paymentRows, invoiceRows] = await Promise.all([
+    const [paymentRows, invoiceRows, returnsAdjustment] = await Promise.all([
       fetchAllRows<PaymentRow>((lo, hi) => {
         let q = supabase.from('payments').select('invoice_id, method, bank_name, amount, paid_at, reference, payment_type, cheque_status');
         if (from) q = q.gte('paid_at', from);
@@ -110,7 +112,9 @@ export const DailySalesReport: React.FC = () => {
         if (to)   q = q.lte('created_at', to);
         return q.order('created_at', { ascending: false }).order('id').range(lo, hi);
       }).catch(() => [] as InvoiceRow[]),
+      getReturnsAdjustment(from ?? undefined, to ?? undefined).catch(() => ({ revenue: 0, cogs: 0, count: 0 })),
     ]);
+    setReturnsAdj(returnsAdjustment);
     setPayments(paymentRows);
     const invs = invoiceRows;
     setAllInvoices(invs);
@@ -183,7 +187,6 @@ export const DailySalesReport: React.FC = () => {
   // Split into sales receipts, settlements, and returns
   const salesPayments      = payments.filter(p => Number(p.amount) > 0 && !p.reference?.startsWith('RETURN-') && p.payment_type !== 'credit_settlement' && p.payment_type !== 'manual_adjustment' && isClearedForReporting(p));
   const settlementPayments = payments.filter(p => Number(p.amount) > 0 && !p.reference?.startsWith('RETURN-') && p.payment_type === 'credit_settlement' && isClearedForReporting(p));
-  const returnPayments     = payments.filter(p => Number(p.amount) < 0 || p.reference?.startsWith('RETURN-'));
 
   // Group sales by method
   const methodMap = new Map<string, MethodGroup>();
@@ -222,8 +225,12 @@ export const DailySalesReport: React.FC = () => {
     return (order.indexOf(a.method) ?? 99) - (order.indexOf(b.method) ?? 99);
   });
 
-  const grossSales = salesPayments.reduce((s, p) => s + Number(p.amount), 0);
-  const returnsTotal = returnPayments.reduce((s, p) => s + Math.abs(Number(p.amount)), 0);
+  // Gross/Net Sales use the same definition as the P&L: every non-cancelled bill
+  // (cash, online AND credit, paid or not) less customer returns. The unpaid
+  // amount is shown separately as information only.
+  const saleInvoices = allInvoices.filter(isSaleInvoice);
+  const grossSales = sumSalesRevenue(saleInvoices);
+  const returnsTotal = returnsAdj.revenue;
   const netSales = grossSales - returnsTotal;
   const settlementsTotal = settlementPayments.reduce((s, p) => s + Number(p.amount), 0);
 
@@ -272,7 +279,7 @@ export const DailySalesReport: React.FC = () => {
         <ReportKPICard label="Gross Sales" value={grossSales} prefix="LKR " icon={TrendingUp} color="bg-green-600" />
         <ReportKPICard label="Returns" value={returnsTotal} prefix="LKR " icon={RotateCcw} color="bg-red-600" />
         <ReportKPICard label="Net Sales" value={netSales} prefix="LKR " icon={TrendingUp} color="bg-blue-600" />
-        <ReportKPICard label="Credit (Unpaid)" value={creditTotal} prefix="LKR " icon={CreditCard} color="bg-amber-600" />
+        <ReportKPICard label="Unpaid (included above)" value={creditTotal} prefix="LKR " icon={CreditCard} color="bg-amber-600" />
         <ReportKPICard label="Payments Received" value={settlementsTotal} prefix="LKR " icon={Wallet} color="bg-teal-600" />
       </div>
 
@@ -336,7 +343,7 @@ export const DailySalesReport: React.FC = () => {
                         <span className="text-sm font-semibold text-red-400">Returns</span>
                       </div>
                     </td>
-                    <td className="px-6 py-3 text-right text-sm text-gray-400 font-mono">{returnPayments.length}</td>
+                    <td className="px-6 py-3 text-right text-sm text-gray-400 font-mono">{returnsAdj.count}</td>
                     <td className="px-6 py-3 text-right text-sm font-bold font-mono text-red-400">({fmtCurrency(returnsTotal)})</td>
                   </tr>
                 )}
@@ -344,7 +351,7 @@ export const DailySalesReport: React.FC = () => {
                 <tr className="bg-[#1d222a]">
                   <td className="px-6 py-4"><span className="text-sm font-bold text-white">NET TOTAL</span></td>
                   <td className="px-6 py-4 text-right text-sm font-bold text-white font-mono">
-                    {salesPayments.length + returnPayments.length}
+                    {saleInvoices.length}
                   </td>
                   <td className="px-6 py-4 text-right text-sm font-bold text-white font-mono">{fmtCurrency(netSales)}</td>
                 </tr>
@@ -537,9 +544,8 @@ export const DailySalesReport: React.FC = () => {
                           const totalPieces = item.cartons * ppc + item.pieces;
                           const grossAmt = Math.abs(item.unit_price) * totalPieces;
                           const lineDiscount = isReturned ? 0 : Math.max(0, grossAmt - item.total);
-                          const baselinePrice = detailInvoice.mode === 'wholesale'
-                            ? (item.products?.wholesale_price ?? 0)
-                            : (item.products?.retail_price ?? 0);
+                          // Profit = selling price − COST price (same as the Sales Profit report).
+                          const baselinePrice = item.products?.cost_price ?? 0;
                           const proportionalDisc = _lineSum > 0 && !isReturned ? _invDisc * (item.total / _lineSum) : 0;
                           const profit = isReturned ? 0 : (item.total - proportionalDisc) - baselinePrice * totalPieces;
                           return (
@@ -594,9 +600,7 @@ export const DailySalesReport: React.FC = () => {
                         const ppc = it.products?.pieces_per_carton || 1;
                         const qty = it.cartons * ppc + it.pieces;
                         const proportionalDisc = _lineSum > 0 ? _invDisc * (it.total / _lineSum) : 0;
-                        const baselinePrice = detailInvoice.mode === 'wholesale'
-                          ? (it.products?.wholesale_price ?? 0)
-                          : (it.products?.retail_price ?? 0);
+                        const baselinePrice = it.products?.cost_price ?? 0;
                         return s + (it.total - proportionalDisc) - baselinePrice * qty;
                       }, 0);
                     return (

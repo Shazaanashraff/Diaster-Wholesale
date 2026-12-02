@@ -1,7 +1,10 @@
 import { supabase } from '../lib/supabase';
 import { fetchAllRows } from '../lib/fetchAllRows';
 import { PRODUCT_STOCK_COLUMNS } from './inventoryService';
-import { signedSaleUnits, colomboTodayKey, colomboEndOfDayIso } from '../utils/reportUtils';
+import {
+  signedSaleUnits, colomboTodayKey, colomboEndOfDayIso,
+  sumSalesRevenue, sumSalesCogs, summarizeReturns, type ReturnRowForTotals,
+} from '../utils/reportUtils';
 
 // ============================================================
 // Types & Interfaces
@@ -76,37 +79,52 @@ export const getProfitAndLoss = async (from?: string, to?: string) => {
       if (to) q = q.lte('created_at', to);
       return q.order('id').range(lo, hi);
     }),
+    // Line items are selected through their invoice's date (not their own
+    // created_at) so revenue and COGS always cover the same set of invoices.
     fetchAllRows<any>((lo, hi) => {
-      let q = supabase.from('invoice_items').select('total, cartons, pieces, products(pieces_per_carton, cost_price), product_id, invoice_id, created_at, invoices(payment_status)');
-      if (from) q = q.gte('created_at', from);
-      if (to) q = q.lte('created_at', to);
+      let q = supabase.from('invoice_items').select('total, cartons, pieces, products(pieces_per_carton, cost_price), invoices!inner(payment_status, created_at)');
+      if (from) q = q.gte('invoices.created_at', from);
+      if (to) q = q.lte('invoices.created_at', to);
       return q.order('id').range(lo, hi);
     }),
   ]);
+  const returns = await getReturnsAdjustment(from, to);
 
-  const revenue = invoices
-    .filter(i => i.payment_status === 'paid' || i.payment_status === 'partial')
-    .reduce((sum, i) => sum + Number(i.total), 0);
+  // Every non-cancelled sale (cash, online, credit — paid or not), less returns.
+  const grossSales = sumSalesRevenue(invoices);
+  const revenue = grossSales - returns.revenue;
 
   const totalExpenses = expenses.reduce((sum, e) => sum + Number(e.amount), 0);
 
-  let cogs = 0;
-  items.forEach(item => {
-    const inv = item.invoices as { payment_status?: string } | null;
-    if (inv?.payment_status === 'cancelled') return;
-    const prod = item.products as { pieces_per_carton?: number; cost_price?: number } | null;
-    const ppc = prod?.pieces_per_carton || 1;
-    // Negative-total lines are exchange return credits — subtract their COGS
-    // (the units went back into stock) instead of adding it again.
-    const totalPieces = signedSaleUnits(item.cartons * ppc + item.pieces, item.total);
-    const unitCost = prod?.cost_price || 0;
-    cogs += unitCost * totalPieces;
-  });
+  // Same invoices as revenue; the cost of returned stock is reversed.
+  const salesCogs = sumSalesCogs(items);
+  const cogs = salesCogs - returns.cogs;
 
   const grossProfit = revenue - cogs;
   const netProfit = grossProfit - totalExpenses;
 
-  return { revenue, cogs, grossProfit, expenses: totalExpenses, netProfit };
+  return {
+    revenue, cogs, grossProfit, expenses: totalExpenses, netProfit,
+    grossSales, returns: returns.revenue, salesCogs, returnedCogs: returns.cogs,
+  };
+};
+
+/**
+ * Customer returns in a period: value taken back and the cost put back into
+ * stock. Shared by the P&L, Sales Report and Sales Profit report.
+ */
+export const getReturnsAdjustment = async (from?: string, to?: string) => {
+  const rows = await fetchAllRows<ReturnRowForTotals>((lo, hi) => {
+    let q = supabase
+      .from('sales_returns')
+      .select('return_type, reason, status, sales_return_items(return_cartons, return_pieces, total, products(pieces_per_carton, cost_price))')
+      .eq('return_type', 'Return')
+      .neq('status', 'Cancelled');
+    if (from) q = q.gte('created_at', from);
+    if (to) q = q.lte('created_at', to);
+    return q.order('id').range(lo, hi);
+  });
+  return summarizeReturns(rows);
 };
 
 /** 1.2 Sales Profit Report */
@@ -115,9 +133,10 @@ export const getSalesProfitReport = async (from?: string, to?: string) => {
   const data = await fetchAllRows<any>((lo, hi) => {
     let query = supabase
       .from('invoice_items')
-      .select('invoice_id, product_id, cartons, pieces, unit_price, total, created_at, products(name, pieces_per_carton, cost_price), invoices(invoice_no, payment_status, salesperson_id, salesperson_name, subtotal, discount, salesperson:salespeople(name))');
-    if (from) query = query.gte('created_at', from);
-    if (to) query = query.lte('created_at', to);
+      .select('invoice_id, product_id, cartons, pieces, unit_price, total, created_at, products(name, pieces_per_carton, cost_price), invoices!inner(invoice_no, payment_status, created_at, salesperson_id, salesperson_name, subtotal, discount, salesperson:salespeople(name))');
+    // Filter by the invoice's date so this report and the P&L cover the same bills.
+    if (from) query = query.gte('invoices.created_at', from);
+    if (to) query = query.lte('invoices.created_at', to);
     return query.order('created_at', { ascending: false }).order('id').range(lo, hi);
   });
 

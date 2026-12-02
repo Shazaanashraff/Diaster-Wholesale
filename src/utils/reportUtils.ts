@@ -162,6 +162,79 @@ export function signedSaleUnits(units: number, priceOrTotal: number): number {
   return Number(priceOrTotal) < 0 ? -units : units;
 }
 
+// ── One definition of "a sale" shared by P&L, Sales Report, Sales Profit and
+// the Dashboard, so their numbers reconcile. A sale is every invoice that is not
+// cancelled — cash, online AND credit, paid or not. Payment status only affects
+// collections, never whether it counts as revenue.
+export function isSaleInvoice(inv: { payment_status?: string | null }): boolean {
+  return inv.payment_status !== 'cancelled';
+}
+
+export function sumSalesRevenue(invoices: { total: number | string; payment_status?: string | null }[]): number {
+  return invoices.filter(isSaleInvoice).reduce((s, i) => s + Number(i.total), 0);
+}
+
+/** Cost of goods on invoice lines (cost_price × pieces). Exchange credit lines
+ *  (negative total) subtract. Cancelled invoices are ignored. */
+export function sumSalesCogs(items: {
+  total: number | string;
+  cartons: number;
+  pieces: number;
+  products?: { pieces_per_carton?: number | null; cost_price?: number | null } | null;
+  invoices?: { payment_status?: string | null } | null;
+}[]): number {
+  let cogs = 0;
+  for (const item of items) {
+    if (item.invoices && !isSaleInvoice(item.invoices)) continue;
+    const ppc = item.products?.pieces_per_carton || 1;
+    const units = signedSaleUnits(item.cartons * ppc + item.pieces, Number(item.total));
+    cogs += (item.products?.cost_price || 0) * units;
+  }
+  return cogs;
+}
+
+export interface ReturnRowForTotals {
+  return_type?: string | null;
+  reason?: string | null;
+  status?: string | null;
+  sales_return_items?: {
+    return_cartons: number;
+    return_pieces: number;
+    total: number | string;
+    products?: { pieces_per_carton?: number | null; cost_price?: number | null } | null;
+  }[] | null;
+}
+
+/** A damaged return is written off — it never goes back into stock. */
+export function returnRestocks(r: { return_type?: string | null; reason?: string | null }): boolean {
+  return !(r.return_type === 'Return' && (r.reason ?? '').trim().toLowerCase() === 'damaged');
+}
+
+/**
+ * Money and cost taken back by customer returns in a period.
+ *  - revenue: value of everything returned.
+ *  - cogs:    cost of what went back into stock (damaged returns excluded).
+ * Only plain `Return` rows count: an `Exchange` is already netted inside its
+ * EXC- invoice (negative credit lines), so counting it here would double it.
+ * Cancelled returns are ignored.
+ */
+export function summarizeReturns(rows: ReturnRowForTotals[]): { revenue: number; cogs: number; count: number } {
+  let revenue = 0, cogs = 0, count = 0;
+  for (const r of rows) {
+    if (r.return_type !== 'Return' || r.status === 'Cancelled') continue;
+    count++;
+    const restock = returnRestocks(r);
+    for (const it of r.sales_return_items ?? []) {
+      revenue += Math.abs(Number(it.total));
+      if (restock) {
+        const ppc = it.products?.pieces_per_carton || 1;
+        cogs += (it.products?.cost_price || 0) * (it.return_cartons * ppc + it.return_pieces);
+      }
+    }
+  }
+  return { revenue, cogs, count };
+}
+
 // Excel export — one workbook, any number of sheets. xlsx is loaded on demand
 // so it stays out of the main bundle until someone actually exports.
 export interface XlsxSheet {

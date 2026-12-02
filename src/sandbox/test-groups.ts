@@ -101,7 +101,7 @@ export const TEST_GROUPS: TestGroup[] = [
   {
     id: 'reports',
     label: 'Reports',
-    vitestFiles: ['src/lib/fetchAllRows.test.ts', 'src/utils/reportUtils.period.test.ts'],
+    vitestFiles: ['src/lib/fetchAllRows.test.ts', 'src/utils/reportUtils.period.test.ts', 'src/utils/reportReconciliation.test.ts'],
     e2e: null,
     unitDesc:
       'Report date periods ("Last 6 Months", no "All Time") and the fetch-all-pages helper that ' +
