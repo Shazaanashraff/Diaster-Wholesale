@@ -481,3 +481,199 @@ export async function getStockLedger(productId?: string, limit: number | null = 
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
     .slice(0, limit ?? undefined);
 }
+
+// ============================================================
+// Full stock history of ONE product — every movement from the start, with a running balance
+// ============================================================
+
+export interface StockHistoryLine {
+  id: string;
+  when: string;
+  action: string;
+  location: string;
+  /** Signed pieces: + stock in, - stock out. */
+  quantity: number;
+  /** Pieces on hand after this line. */
+  balance: number;
+  /** Invoice / GRN / transfer / return number (the document behind the movement). */
+  reference: string;
+  /** Extra words (adjustment reason, note) shown under the reference. */
+  note: string;
+  by: string;
+}
+
+const one = <T,>(v: T | T[] | null | undefined): T | null => (Array.isArray(v) ? v[0] ?? null : v ?? null);
+
+/** Pull the document number out of a free-text adjustment reason, e.g. "Transfer out: ST0004 → ...". */
+function referenceFromReason(reason: string): string {
+  const m = reason.match(/\b(ST\d+|INV-\w+|EXC-\w+|RET-\w+|PO-?\w+|GRN-?\w+)\b/i);
+  return m ? m[1].toUpperCase() : '';
+}
+
+/**
+ * Every stock movement of a product, oldest first, each with the quantity left afterwards.
+ *
+ * Built from the records that survive: purchase receipts (GRN), sales, exchanges, customer returns,
+ * transfers and manual adjustments / cancellations / damages. Stock that arrived before any of
+ * those were recorded (opening stock, imports, batches already used up) is shown as the first
+ * line, worked out so the final balance equals the stock on hand today.
+ *
+ * @param currentUnits pieces on hand now (all locations) — what the last balance must equal.
+ */
+export async function getProductStockHistory(productId: string, currentUnits: number): Promise<StockHistoryLine[]> {
+  const PAGE = 1000;
+  async function all<T>(build: () => { range: (a: number, b: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }> }): Promise<T[]> {
+    const rows: T[] = [];
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await build().range(from, from + PAGE - 1);
+      if (error) throw new Error(error.message);
+      rows.push(...(data ?? []));
+      if (!data || data.length < PAGE) break;
+    }
+    return rows;
+  }
+
+  // Sales are essential; the other sources are best-effort so one unavailable table never blanks the history.
+  const optional = async <T,>(label: string, run: Promise<T[]>): Promise<T[]> => {
+    try { return await run; } catch (err) {
+      console.warn(`Stock history: ${label} could not be loaded`, err);
+      return [];
+    }
+  };
+
+  const [product, receipts, sales, returnRows, adjustments, transferRows] = await Promise.all([
+    supabase.from('products').select('pieces_per_carton, created_at').eq('id', productId).single(),
+    optional('purchase receipts', all<any>(() => supabase
+      .from('purchase_receive')
+      .select('id, received_units, damaged_units, received_at, purchases(reference, status, created_at, locations(name))')
+      .eq('product_id', productId).order('received_at', { ascending: true }) as never)),
+    all<any>(() => supabase
+      .from('invoice_items')
+      .select('id, cartons, pieces, unit_price, created_at, products(pieces_per_carton), invoices(invoice_no, created_at, notes, salesperson_name, salesperson:salespeople(name))')
+      .eq('product_id', productId).gte('unit_price', 0).order('created_at', { ascending: true }) as never),
+    optional('returns', all<any>(() => supabase
+      .from('sales_return_items')
+      .select('id, return_cartons, return_pieces, products(pieces_per_carton), sales_returns!inner(return_number, return_type, status, reason, resolution_type, returned_by, created_at, updated_at, location:locations(name), original:invoices!original_invoice_id(invoice_no))')
+      .eq('product_id', productId) as never)),
+    all<any>(() => supabase
+      .from('stock_adjustments')
+      .select('id, adjustment_pieces, reason, adjusted_by, created_at, locations(name)')
+      .eq('product_id', productId).order('created_at', { ascending: true }) as never),
+    optional('transfers', all<any>(() => supabase
+      .from('stock_transfer_items')
+      .select('id, quantity, stock_transfers!inner(reference, status, completed_at, created_at, approved_by, requested_by, to_loc:locations!to_location_id(name))')
+      .eq('product_id', productId) as never)),
+  ]);
+
+  const ppcOf = (p: unknown) => Number(one<{ pieces_per_carton?: number }>(p as never)?.pieces_per_carton ?? 1) || 1;
+  type Raw = Omit<StockHistoryLine, 'balance'> & { order: number };
+  const lines: Raw[] = [];
+
+  // GRN — stock received against a purchase order
+  for (const r of receipts) {
+    const pu = one<{ reference?: string; status?: string; created_at?: string; locations?: unknown }>(r.purchases);
+    if (pu && pu.status && !['received', 'completed'].includes(pu.status)) continue;
+    const qty = Math.max(0, Number(r.received_units ?? 0) - Number(r.damaged_units ?? 0));
+    if (qty <= 0) continue;
+    lines.push({
+      id: `grn-${r.id}`, when: r.received_at ?? pu?.created_at ?? '', action: 'GRN (stock in)',
+      location: one<{ name?: string }>(pu?.locations as never)?.name ?? 'Warehouse',
+      quantity: qty, reference: pu?.reference ?? '', note: '', by: 'Procurement', order: 0,
+    });
+  }
+
+  // Sales and exchange items handed out
+  for (const r of sales) {
+    const inv = one<{ invoice_no?: string; created_at?: string; salesperson_name?: string; salesperson?: unknown }>(r.invoices);
+    const qty = Number(r.cartons ?? 0) * ppcOf(r.products) + Number(r.pieces ?? 0);
+    if (qty <= 0) continue;
+    const isExchange = (inv?.invoice_no ?? '').startsWith('EXC-');
+    const sp = one<{ name?: string }>(inv?.salesperson as never)?.name ?? inv?.salesperson_name;
+    lines.push({
+      id: `sale-${r.id}`, when: inv?.created_at ?? r.created_at, action: isExchange ? 'Exchange (given)' : 'Sale',
+      location: 'Shop', quantity: -qty, reference: inv?.invoice_no ?? '', note: '', by: sp || 'POS', order: 1,
+    });
+  }
+
+  // Customer returns and exchanges (stock coming back), damaged-return replacements (stock going out)
+  for (const r of returnRows) {
+    const sr = one<any>(r.sales_returns);
+    if (!sr || sr.status === 'Cancelled') continue;
+    const qty = Number(r.return_cartons ?? 0) * ppcOf(r.products) + Number(r.return_pieces ?? 0);
+    if (qty <= 0) continue;
+    const isDamaged = sr.return_type === 'Return' && String(sr.reason ?? '').trim().toLowerCase() === 'damaged';
+    const loc = one<{ name?: string }>(sr.location)?.name ?? 'Shop';
+    const orig = one<{ invoice_no?: string }>(sr.original)?.invoice_no;
+    if (!isDamaged) {
+      lines.push({
+        id: `ret-${r.id}`, when: sr.created_at, action: sr.return_type === 'Exchange' ? 'Exchange (returned)' : 'Customer return',
+        location: loc, quantity: qty, reference: sr.return_number, note: orig ? `on ${orig}` : '', by: sr.returned_by || '—', order: 0,
+      });
+    } else if (sr.resolution_type === 'Replaced') {
+      lines.push({
+        id: `dmg-${r.id}`, when: sr.updated_at ?? sr.created_at, action: 'Damage replacement',
+        location: loc, quantity: -qty, reference: sr.return_number, note: orig ? `on ${orig}` : '', by: sr.returned_by || '—', order: 1,
+      });
+    }
+  }
+
+  // Manual adjustments, cancellations, damages, supplier returns, transfers out
+  const transferInSeen = new Set<string>();
+  for (const a of adjustments) {
+    const reason = String(a.reason ?? '');
+    const qty = Number(a.adjustment_pieces ?? 0);
+    if (qty === 0) continue;
+    let action = qty >= 0 ? 'Adjustment in' : 'Adjustment out';
+    if (reason.startsWith('[CANCEL]')) action = 'Invoice cancelled (stock back)';
+    else if (reason.startsWith('[TRANSFER-OUT STORE->SHOP]') || /^Transfer out:/i.test(reason)) action = 'Transfer out';
+    else if (reason.startsWith('[TRANSFER-IN STORE->SHOP]') || /^Transfer in:/i.test(reason)) action = 'Transfer in';
+    else if (/^Supplier Return:/i.test(reason)) action = 'Supplier return';
+    else if (/damage/i.test(reason)) action = 'Damage / write-off';
+    else if (reason.toLowerCase().includes('return')) action = 'Return adjustment';
+    const ref = referenceFromReason(reason);
+    if (action === 'Transfer in' && ref) transferInSeen.add(ref);
+    lines.push({
+      id: `adj-${a.id}`, when: a.created_at, action, location: one<{ name?: string }>(a.locations)?.name ?? '—',
+      quantity: qty, reference: ref, note: reason.replace(/^\[[A-Z>\- ]+\]\s*/, ''), by: a.adjusted_by || 'system', order: qty >= 0 ? 0 : 1,
+    });
+  }
+
+  // Transfers received at the destination (the matching "out" is the adjustment above)
+  for (const t of transferRows) {
+    const tr = one<any>(t.stock_transfers);
+    if (!tr || tr.status !== 'completed' || transferInSeen.has(String(tr.reference).toUpperCase())) continue;
+    lines.push({
+      id: `trf-${t.id}`, when: tr.completed_at ?? tr.created_at, action: 'Transfer in',
+      location: one<{ name?: string }>(tr.to_loc)?.name ?? 'Shop', quantity: Number(t.quantity ?? 0),
+      reference: tr.reference, note: '', by: tr.approved_by || tr.requested_by || '—', order: 0,
+    });
+  }
+
+  const dated = lines.filter(l => l.when && !Number.isNaN(new Date(l.when).getTime()));
+  dated.sort((a, b) => new Date(a.when).getTime() - new Date(b.when).getTime() || a.order - b.order);
+
+  // Whatever the records above do not explain is stock that was already there at the start.
+  const recorded = dated.reduce((s, l) => s + l.quantity, 0);
+  const opening = currentUnits - recorded;
+  const created = (product.data as { created_at?: string } | null)?.created_at;
+  const firstWhen = dated.length ? new Date(dated[0].when).getTime() : Date.now();
+  const openingWhen = new Date(Math.min(firstWhen, created ? new Date(created).getTime() : firstWhen) - 1000).toISOString();
+
+  const result: StockHistoryLine[] = [];
+  let balance = 0;
+  if (opening !== 0) {
+    balance = opening;
+    result.push({
+      id: 'opening', when: openingWhen,
+      action: opening > 0 ? 'Opening stock' : 'Earlier stock correction',
+      location: '—', quantity: opening, balance, reference: '',
+      note: opening > 0 ? 'Stock on hand before the first recorded movement' : 'Stock change that was not recorded', by: '—',
+    });
+  }
+  for (const l of dated) {
+    balance += l.quantity;
+    const { order: _order, ...rest } = l;
+    result.push({ ...rest, balance });
+  }
+  return result;
+}

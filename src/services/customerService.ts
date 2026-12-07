@@ -69,11 +69,25 @@ export const updateCustomer = async (
 export const getCustomerLedger = async (
   id: string
 ): Promise<{ invoices: Invoice[]; payments: Payment[] }> => {
-  const { data: invoices, error: invError } = await supabase
+  const withReturns = await supabase
     .from('invoices')
-    .select('*, invoice_items(*)')
+    .select('*, invoice_items(*), sales_returns!original_invoice_id(id, return_number, return_type, status, resolution_type, created_at, original_invoice_id, sales_return_items(total))')
     .eq('customer_id', id)
     .order('created_at', { ascending: false });
+
+  let invoices = withReturns.data;
+  let invError = withReturns.error;
+  if (invError) {
+    // The returns join is an add-on: never lose the whole ledger because of it.
+    console.error('Customer ledger: returns could not be loaded, showing invoices only:', invError.message);
+    const plain = await supabase
+      .from('invoices')
+      .select('*, invoice_items(*)')
+      .eq('customer_id', id)
+      .order('created_at', { ascending: false });
+    invoices = plain.data;
+    invError = plain.error;
+  }
 
   if (invError) throw invError;
 

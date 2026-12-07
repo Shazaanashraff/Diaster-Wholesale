@@ -7,9 +7,11 @@ interface ModalProps {
   onClose: () => void;
   title: string;
   children: React.ReactNode;
+  /** Tailwind max-width class for the dialog. Wide tables pass e.g. 'max-w-5xl'. */
+  maxWidthClass?: string;
 }
 
-export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children }) => {
+export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children, maxWidthClass = 'max-w-xl' }) => {
   useEffect(() => {
     if (isOpen) {
       document.body.style.overflow = 'hidden';
@@ -37,7 +39,7 @@ export const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children }
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 20 }}
             transition={{ type: "spring", duration: 0.5, bounce: 0.3 }}
-            className="relative w-full max-w-xl bg-[#171c23] rounded-[2.5rem] shadow-2xl border border-[#2b313a]"
+            className={`relative w-full ${maxWidthClass} bg-[#171c23] rounded-[2.5rem] shadow-2xl border border-[#2b313a]`}
           >
             <div className="flex items-center justify-between p-8 border-b border-[#2b313a]">
               <h3 className="text-xl font-bold text-white tracking-tight">{title}</h3>

@@ -23,6 +23,7 @@ import { AnimatedNumber } from '../components/AnimatedNumber';
 import { usePermissions } from '../utils/permissions';
 import { InvoiceViewModal } from '../components/InvoiceViewModal';
 import { exportToXLSX, isClearedForReporting } from '../utils/reportUtils';
+import { returnCreditValue, invoiceBalance } from '../utils/returnLedger';
 
 type PayMethod = 'cash' | 'bank_transfer' | 'cheque';
 type ChequeTab = 'float' | 'completed' | 'returned';
@@ -276,6 +277,22 @@ export const CustomerDetailPage: React.FC = () => {
   const unpaidInvoices   = invoices.filter(i => i.payment_status !== 'paid');
   const chequeFloat      = customer.cheque_float || 0;
 
+  // Returns taken on this customer's bills. Each one is a line in the ledger (a minus amount) and is
+  // taken off the bill's balance.
+  const returnLines = invoices
+    .filter(inv => (inv.payment_status as string) !== 'cancelled')
+    .flatMap(inv => (inv.sales_returns ?? []).map(r => ({ inv, ret: r, value: returnCreditValue(r) })))
+    .filter(x => x.value > 0);
+  type LedgerEntry =
+    | { kind: 'payment'; date: string; key: string; pay: Payment }
+    | { kind: 'return'; date: string; key: string; inv: Invoice; retNo: string; value: number };
+  const ledgerEntries: LedgerEntry[] = [
+    ...payments.map(pay => ({ kind: 'payment' as const, date: pay.paid_at, key: pay.id, pay })),
+    ...returnLines.map(x => ({ kind: 'return' as const, date: x.ret.created_at, key: x.ret.id, inv: x.inv, retNo: x.ret.return_number, value: x.value })),
+  ].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+  const billBalance = (inv: Invoice) =>
+    invoiceBalance(Number(inv.total) || 0, payments.filter(p => p.invoice_id === inv.id), inv.sales_returns ?? []);
+
   const pendingCheques    = payments.filter(p => p.method === 'cheque' && p.cheque_status === 'pending');
   const processingCheques = payments.filter(p => p.method === 'cheque' && p.cheque_status === 'processing');
   const completedCheques  = payments.filter(p => p.method === 'cheque' && p.cheque_status === 'completed');
@@ -339,6 +356,10 @@ export const CustomerDetailPage: React.FC = () => {
         counted,
       });
     }
+    for (const x of returnLines) {
+      if (!x.ret.created_at || !inRange(x.ret.created_at)) continue;
+      lines.push({ date: x.ret.created_at, ref: x.ret.return_number, desc: `Return on ${x.inv.invoice_no}`, debit: 0, credit: x.value, counted: true });
+    }
     lines.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
     const r2 = (n: number) => Math.round(n * 100) / 100;
@@ -347,7 +368,7 @@ export const CustomerDetailPage: React.FC = () => {
       [`Customer Statement — ${customer.name}`],
       [`Period: ${exportFrom || 'Beginning'} to ${exportTo || 'Today'}${!exportFrom && !exportTo ? ' (All Time)' : ''}`],
       [],
-      ['Date', 'Reference', 'Description', 'Debit (Billed)', 'Credit (Paid)', 'Balance'],
+      ['Date', 'Reference', 'Description', 'Debit (Billed)', 'Credit (Paid / Returned)', 'Balance'],
     ];
     for (const l of lines) {
       if (l.counted) { balance += l.debit - l.credit; totalDebit += l.debit; totalCredit += l.credit; }
@@ -538,6 +559,16 @@ export const CustomerDetailPage: React.FC = () => {
                       <td className="py-4 text-xs font-semibold text-gray-500">{new Date(inv.created_at!).toLocaleDateString()}</td>
                       <td className="py-4 text-sm font-mono font-bold text-white text-right">
                         Rs. {(inv.total || 0).toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        {(inv.payment_status as string) !== 'cancelled' && (inv.sales_returns ?? []).some(r => returnCreditValue(r) > 0) && (
+                          <span className="block text-[10px] font-semibold text-amber-400">
+                            Returned - Rs. {(inv.sales_returns ?? []).reduce((sum, r) => sum + returnCreditValue(r), 0).toLocaleString('en-LK', { minimumFractionDigits: 2 })}
+                          </span>
+                        )}
+                        {(inv.payment_status as string) !== 'cancelled' && inv.payment_status !== 'paid' && (
+                          <span className="block text-[10px] font-semibold text-gray-400">
+                            Balance Rs. {billBalance(inv).toLocaleString('en-LK', { minimumFractionDigits: 2 })}
+                          </span>
+                        )}
                       </td>
                       <td className="py-4 text-right">
                         <span className={cn(
@@ -575,9 +606,27 @@ export const CustomerDetailPage: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#2b313a]">
-                  {payments.length === 0 ? (
+                  {ledgerEntries.length === 0 ? (
                     <tr><td colSpan={4} className="py-12 text-center text-sm text-gray-500 font-semibold italic">No payments found</td></tr>
-                  ) : payments.map(pay => {
+                  ) : ledgerEntries.map(entry => {
+                    if (entry.kind === 'return') {
+                      return (
+                        <tr key={`ret-${entry.key}`} className="hover:bg-[#1d222a]/50 transition-colors">
+                          <td className="py-3 text-xs font-semibold text-gray-500 align-top pt-4">{new Date(entry.date).toLocaleDateString()}</td>
+                          <td className="py-3 align-top pt-4">
+                            <button type="button" onClick={() => setViewInvoiceId(entry.inv.id)} title="View / reprint invoice" className="text-sm font-bold text-white underline decoration-dotted underline-offset-4 hover:text-primary">{entry.inv.invoice_no}</button>
+                          </td>
+                          <td className="py-3 align-top pt-4">
+                            <span className="text-xs font-bold text-amber-400">Return</span>
+                            <span className="block text-[10px] text-gray-600 font-mono">{entry.retNo}</span>
+                          </td>
+                          <td className="py-3 text-sm font-mono font-bold text-right align-top pt-4 text-amber-400">
+                            - Rs. {entry.value.toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </td>
+                        </tr>
+                      );
+                    }
+                    const pay = entry.pay;
                     const linkedInv = pay.invoice_id ? invoices.find(i => i.id === pay.invoice_id) : null;
                     const isNeg = pay.amount < 0;
                     const isLoading = chequeActionLoading[pay.id];

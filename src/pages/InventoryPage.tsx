@@ -5,7 +5,7 @@ import { usePermissions } from '../utils/permissions';
 import { cn } from '../lib/utils';
 import { motion, AnimatePresence } from 'framer-motion';
 import type { ProductStock } from '../types';
-import { getInventory, getInventoryByLocation, insertStockAdjustment, getStockLedger, type StockLedgerEntry, type InventoryByLocationRow } from '../services/inventoryService';
+import { getInventory, getInventoryByLocation, insertStockAdjustment, getStockLedger, getProductStockHistory, type StockLedgerEntry, type StockHistoryLine, type InventoryByLocationRow } from '../services/inventoryService';
 import { getLocations } from '../services/supplierService';
 import type { Location } from '../types';
 import { computeStock } from '../utils/stockUtils';
@@ -32,7 +32,7 @@ export const InventoryPage: React.FC = () => {
   const [ledgerError, setLedgerError] = useState<string | null>(null);
   const [ledgerLoaded, setLedgerLoaded] = useState(false);
   const [historyProduct, setHistoryProduct] = useState<ProductStock | null>(null);
-  const [historyRows, setHistoryRows] = useState<StockLedgerEntry[]>([]);
+  const [historyRows, setHistoryRows] = useState<StockHistoryLine[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
 
@@ -144,7 +144,7 @@ export const InventoryPage: React.FC = () => {
     setHistoryLoading(true);
 
     try {
-      const rows = await getStockLedger(row.product_id, null);
+      const rows = await getProductStockHistory(row.product_id, computeStock(row).totalPieces);
       setHistoryRows(rows);
     } catch (err) {
       setHistoryError(err instanceof Error ? err.message : 'Failed to load stock history');
@@ -793,6 +793,7 @@ export const InventoryPage: React.FC = () => {
         isOpen={historyProduct !== null}
         onClose={closeHistory}
         title={historyProduct ? `Stock History — ${historyProduct.name}` : 'Stock History'}
+        maxWidthClass="max-w-6xl"
       >
         {historyProduct && (
           <div className="space-y-5">
@@ -813,12 +814,21 @@ export const InventoryPage: React.FC = () => {
             </div>
 
             <div className="rounded-2xl border border-[#2b313a] overflow-hidden">
-              <div className="overflow-x-auto custom-scrollbar max-h-[420px]">
-                <table className="w-full min-w-[760px] text-left border-collapse">
-                  <thead>
+              <div className="overflow-y-auto custom-scrollbar max-h-[460px]">
+                <table className="w-full table-fixed text-left border-collapse">
+                  <colgroup>
+                    <col style={{ width: '14%' }} />
+                    <col style={{ width: '17%' }} />
+                    <col style={{ width: '16%' }} />
+                    <col style={{ width: '10%' }} />
+                    <col style={{ width: '7%' }} />
+                    <col style={{ width: '8%' }} />
+                    <col style={{ width: '28%' }} />
+                  </colgroup>
+                  <thead className="sticky top-0 z-10">
                     <tr className="bg-[#1d222a] border-b border-[#2b313a]">
-                      {['When', 'What happened', 'Location', 'Qty', 'By whom', 'Reason / Reference'].map((h) => (
-                        <th key={h} className="px-4 py-3 text-[10px] font-bold text-gray-500 uppercase tracking-widest">
+                      {[['When', ''], ['What happened', ''], ['Reference', ''], ['Location', ''], ['Qty', 'text-right'], ['Balance', 'text-right'], ['By', '']].map(([h, cls]) => (
+                        <th key={h} className={cn('px-3 py-3 text-[10px] font-bold text-gray-500 uppercase tracking-widest', cls)}>
                           {h}
                         </th>
                       ))}
@@ -827,27 +837,31 @@ export const InventoryPage: React.FC = () => {
                   <tbody className="divide-y divide-[#2b313a] bg-[#171c23]">
                     {historyLoading ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-8 text-xs text-gray-500 text-center">Loading stock history…</td>
+                        <td colSpan={7} className="px-4 py-8 text-xs text-gray-500 text-center">Loading stock history…</td>
                       </tr>
                     ) : historyError ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-8 text-xs text-red-400 text-center">{historyError}</td>
+                        <td colSpan={7} className="px-4 py-8 text-xs text-red-400 text-center">{historyError}</td>
                       </tr>
                     ) : historyRows.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-4 py-8 text-xs text-gray-500 text-center">No stock history yet.</td>
+                        <td colSpan={7} className="px-4 py-8 text-xs text-gray-500 text-center">No stock history yet.</td>
                       </tr>
                     ) : (
                       historyRows.map((row) => (
-                        <tr key={row.id} className="hover:bg-[#1d222a] transition-colors">
-                          <td className="px-4 py-3 text-[11px] text-gray-400 whitespace-nowrap">{new Date(row.created_at).toLocaleString()}</td>
-                          <td className="px-4 py-3 text-xs font-semibold text-gray-300">{row.action}</td>
-                          <td className="px-4 py-3 text-xs font-semibold uppercase text-gray-400">{row.location}</td>
-                          <td className={cn('px-4 py-3 text-xs font-mono font-bold', row.quantity >= 0 ? 'text-emerald-400' : 'text-red-400')}>
+                        <tr key={row.id} className="hover:bg-[#1d222a] transition-colors align-top">
+                          <td className="px-3 py-2.5 text-[11px] text-gray-400 break-words">{new Date(row.when).toLocaleString()}</td>
+                          <td className="px-3 py-2.5 text-xs font-semibold text-gray-300 break-words">{row.action}</td>
+                          <td className="px-3 py-2.5 text-xs text-gray-300 font-mono break-all">
+                            {row.reference || '—'}
+                            {row.note && <span className="block font-sans text-[10px] text-gray-500 break-words">{row.note}</span>}
+                          </td>
+                          <td className="px-3 py-2.5 text-xs font-semibold uppercase text-gray-400 break-words">{row.location}</td>
+                          <td className={cn('px-3 py-2.5 text-xs font-mono font-bold text-right', row.quantity >= 0 ? 'text-emerald-400' : 'text-red-400')}>
                             {row.quantity >= 0 ? '+' : ''}{row.quantity}
                           </td>
-                          <td className="px-4 py-3 text-xs text-gray-400">{row.actor}</td>
-                          <td className="px-4 py-3 text-xs text-gray-500">{row.reference || '—'}</td>
+                          <td className="px-3 py-2.5 text-xs font-mono font-bold text-right text-white">{row.balance}</td>
+                          <td className="px-3 py-2.5 text-xs text-gray-400 break-words">{row.by}</td>
                         </tr>
                       ))
                     )}

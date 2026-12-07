@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import { listPriceFor } from '../utils/profit';
 import { fetchAllRows } from '../lib/fetchAllRows';
 import { PRODUCT_STOCK_COLUMNS } from './inventoryService';
 import {
@@ -133,7 +134,7 @@ export const getSalesProfitReport = async (from?: string, to?: string) => {
   const data = await fetchAllRows<any>((lo, hi) => {
     let query = supabase
       .from('invoice_items')
-      .select('invoice_id, product_id, cartons, pieces, unit_price, total, created_at, products(name, pieces_per_carton, cost_price), invoices!inner(invoice_no, payment_status, created_at, salesperson_id, salesperson_name, subtotal, discount, salesperson:salespeople(name))');
+      .select('invoice_id, product_id, cartons, pieces, unit_price, total, created_at, products(name, pieces_per_carton, cost_price, wholesale_price, retail_price), invoices!inner(invoice_no, mode, payment_status, created_at, salesperson_id, salesperson_name, subtotal, discount, salesperson:salespeople(name))');
     // Filter by the invoice's date so this report and the P&L cover the same bills.
     if (from) query = query.gte('invoices.created_at', from);
     if (to) query = query.lte('invoices.created_at', to);
@@ -143,7 +144,7 @@ export const getSalesProfitReport = async (from?: string, to?: string) => {
   return data
     .filter(item => (item.invoices as { payment_status?: string } | null)?.payment_status !== 'cancelled')
     .map(item => {
-    const prod = item.products as { name?: string; pieces_per_carton?: number; cost_price?: number } | null;
+    const prod = item.products as { name?: string; pieces_per_carton?: number; cost_price?: number; wholesale_price?: number; retail_price?: number } | null;
     const ppc = prod?.pieces_per_carton || 1;
     // Exchange return credit lines carry a negative unit_price — show them as a
     // negative quantity / negative cost so the line nets the original sale out
@@ -153,6 +154,7 @@ export const getSalesProfitReport = async (from?: string, to?: string) => {
     const totalCost = unitCost * totalPieces;
     const inv = item.invoices as {
       invoice_no?: string;
+      mode?: string;
       salesperson?: { name?: string } | { name?: string }[];
       salesperson_name?: string;
       subtotal?: number;
@@ -166,6 +168,8 @@ export const getSalesProfitReport = async (from?: string, to?: string) => {
     const allocatedDiscount = Number(item.total) * discountRatio;
     const netRevenue = Number(item.total) - allocatedDiscount;
     const profit = netRevenue - totalCost;
+    // Sold price minus the product's set selling price (wholesale or retail by bill mode).
+    const sellingProfit = netRevenue - listPriceFor(inv?.mode, prod) * totalPieces;
 
     return {
       invoice_no: inv?.invoice_no,
@@ -177,7 +181,8 @@ export const getSalesProfitReport = async (from?: string, to?: string) => {
       discount: allocatedDiscount,
       total_revenue: netRevenue,
       total_cost: totalCost,
-      profit
+      profit,
+      selling_profit: sellingProfit
     };
   });
 };
@@ -335,6 +340,13 @@ export const getDashboardMetrics = async (): Promise<DashboardMetrics> => {
     cogs: Number(row.cogs ?? 0),
     netProfit: Number(row.netProfit ?? 0),
   };
+};
+
+/** Profit from selling price (sold price - set price) across all sales. null when the database function is not installed yet. */
+export const getSellingPriceProfit = async (): Promise<number | null> => {
+  const { data, error } = await supabase.rpc('get_selling_price_profit');
+  if (error) return null;
+  return Number(data ?? 0);
 };
 
 export const getTopPerformers = async (period: 'day' | 'month' | 'all' = 'month'): Promise<TopPerformer[]> => {

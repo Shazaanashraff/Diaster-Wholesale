@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
 import { fmtCurrency } from '../../utils/reportUtils';
+import { returnCreditValue } from '../../utils/returnLedger';
 import { ReportTable } from './shared/ReportTable';
 import { ExportBar } from './shared/ExportBar';
 import { ReportKPICard } from './shared/ReportKPICard';
@@ -25,10 +26,17 @@ export const ARAgingReport: React.FC = () => {
 
   useEffect(() => {
     async function load() {
-      const { data } = await supabase
+      let { data, error } = await (supabase
         .from('invoices')
-        .select('total, created_at, customer_id, customers(name), payments(amount)')
-        .in('payment_status', ['unpaid', 'partial']);
+        .select('total, created_at, customer_id, customers(name), payments(amount), sales_returns!original_invoice_id(id, return_number, return_type, status, resolution_type, created_at, sales_return_items(total))')
+        .in('payment_status', ['unpaid', 'partial'])) as { data: any[] | null; error: unknown };
+      if (error) {
+        // Returns are an add-on: fall back to the plain list rather than an empty report.
+        ({ data } = await supabase
+          .from('invoices')
+          .select('total, created_at, customer_id, customers(name), payments(amount)')
+          .in('payment_status', ['unpaid', 'partial']));
+      }
 
       const map: Record<string, AgingRow> = {};
       const now = Date.now();
@@ -37,7 +45,9 @@ export const ARAgingReport: React.FC = () => {
         const cid = inv.customer_id ?? 'unknown';
         const name = inv.customers?.name ?? 'Walk-in';
         const paid = (inv.payments ?? []).reduce((s: number, p: any) => s + Number(p.amount), 0);
-        const outstanding = Math.max(0, Number(inv.total) - paid);
+        // Returns taken on the bill come off what is still owed.
+        const returned = (inv.sales_returns ?? []).reduce((s: number, r: any) => s + returnCreditValue(r), 0);
+        const outstanding = Math.max(0, Number(inv.total) - paid - returned);
         if (outstanding <= 0) continue;
 
         const ageDays = Math.floor((now - new Date(inv.created_at).getTime()) / 86_400_000);

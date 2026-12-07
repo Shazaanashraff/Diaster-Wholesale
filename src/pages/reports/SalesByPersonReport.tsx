@@ -6,6 +6,7 @@ import { DateRangePicker } from './shared/DateRangePicker';
 import { ExportBar } from './shared/ExportBar';
 import { ReportKPICard } from './shared/ReportKPICard';
 import { cn } from '../../lib/utils';
+import { canSeeCostProfit, listPriceFor, profitFromSellingPrice } from '../../utils/profit';
 import { UserCheck, RefreshCw, TrendingUp } from 'lucide-react';
 
 interface ItemRow {
@@ -13,7 +14,7 @@ interface ItemRow {
   total: number;
   cartons: number;
   pieces: number;
-  products: { pieces_per_carton: number; cost_price: number } | null;
+  products: { pieces_per_carton: number; cost_price?: number; wholesale_price: number; retail_price: number } | null;
   invoices: {
     id: string;
     invoice_no: string;
@@ -32,7 +33,10 @@ interface InvoiceSummary {
   id: string;
   invoice_no: string;
   total: number;
+  /** Profit from cost price (admin / accountant only). */
   profit: number;
+  /** Profit from selling price: sold price − the product's set price. */
+  sellProfit: number;
   payment_status: string;
   mode: string;
   created_at: string;
@@ -45,6 +49,7 @@ interface PersonSummary {
   invoiceCount: number;
   revenue: number;
   profit: number;
+  sellProfit: number;
   paid: number;
   partial: number;
   unpaid: number;
@@ -59,6 +64,9 @@ export const SalesByPersonReport: React.FC = () => {
   const [groups, setGroups] = useState<PersonSummary[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
 
+  // A cashier only ever sees profit from selling price; cost is not even requested for them.
+  const showCost = canSeeCostProfit();
+
   async function load() {
     setLoading(true);
     const { from, to } = getReportDateRange(period, customFrom, customTo);
@@ -67,7 +75,7 @@ export const SalesByPersonReport: React.FC = () => {
     const items = await fetchAllRows<ItemRow>((lo, hi) => {
       let q = supabase
         .from('invoice_items')
-        .select('unit_price, total, cartons, pieces, products(pieces_per_carton, cost_price), invoices(id, invoice_no, total, payment_status, mode, created_at, salesperson_id, salesperson_name, salesperson:salespeople(id, name), customers(name))');
+        .select(`unit_price, total, cartons, pieces, products(pieces_per_carton, wholesale_price, retail_price${showCost ? ', cost_price' : ''}), invoices(id, invoice_no, total, payment_status, mode, created_at, salesperson_id, salesperson_name, salesperson:salespeople(id, name), customers(name))`);
       if (from) q = q.gte('created_at', from);
       if (to)   q = q.lte('created_at', to);
       return q.order('created_at', { ascending: false }).order('id').range(lo, hi);
@@ -88,6 +96,7 @@ export const SalesByPersonReport: React.FC = () => {
       const units = signedSaleUnits(item.cartons * ppc + item.pieces, item.unit_price);
       const unitCost = prod?.cost_price || 0;
       const itemProfit = Number(item.total) - unitCost * units;
+      const itemSellProfit = profitFromSellingPrice(Number(item.total), listPriceFor(inv.mode, prod), units);
 
       const personKey = inv.salesperson?.id ?? inv.salesperson_id ?? inv.salesperson_name ?? 'Unassigned';
       const personName = inv.salesperson?.name ?? inv.salesperson_name ?? 'Unassigned';
@@ -99,6 +108,7 @@ export const SalesByPersonReport: React.FC = () => {
             invoice_no: inv.invoice_no,
             total: Number(inv.total),
             profit: 0,
+            sellProfit: 0,
             payment_status: inv.payment_status,
             mode: inv.mode,
             created_at: inv.created_at,
@@ -109,17 +119,19 @@ export const SalesByPersonReport: React.FC = () => {
         });
       }
       invoiceMap.get(inv.id)!.summary.profit += itemProfit;
+      invoiceMap.get(inv.id)!.summary.sellProfit += itemSellProfit;
     }
 
     const personMap = new Map<string, PersonSummary>();
     for (const { summary, personKey, personName } of invoiceMap.values()) {
       if (!personMap.has(personKey)) {
-        personMap.set(personKey, { id: personKey, name: personName, invoiceCount: 0, revenue: 0, profit: 0, paid: 0, partial: 0, unpaid: 0, invoices: [] });
+        personMap.set(personKey, { id: personKey, name: personName, invoiceCount: 0, revenue: 0, profit: 0, sellProfit: 0, paid: 0, partial: 0, unpaid: 0, invoices: [] });
       }
       const g = personMap.get(personKey)!;
       g.invoiceCount++;
       g.revenue += summary.total;
       g.profit  += summary.profit;
+      g.sellProfit += summary.sellProfit;
       if (summary.payment_status === 'paid')         g.paid++;
       else if (summary.payment_status === 'partial') g.partial++;
       else                                           g.unpaid++;
@@ -136,13 +148,20 @@ export const SalesByPersonReport: React.FC = () => {
 
   const totalRevenue    = groups.reduce((s, g) => s + g.revenue, 0);
   const totalProfit     = groups.reduce((s, g) => s + g.profit,  0);
+  const totalSellProfit = groups.reduce((s, g) => s + g.sellProfit, 0);
   const assignedRevenue = groups.filter(g => g.id !== 'Unassigned').reduce((s, g) => s + g.revenue, 0);
 
-  const exportHeaders = ['Salesperson', 'Invoices', 'Revenue', 'Profit', 'Paid', 'Partial', 'Unpaid'];
+  const exportHeaders = [
+    'Salesperson', 'Invoices', 'Revenue',
+    ...(showCost ? ['Profit (Cost)'] : []), 'Profit (Selling Price)',
+    'Paid', 'Partial', 'Unpaid',
+  ];
   const exportRows = groups.map(g => [
-    g.name, String(g.invoiceCount), fmtCurrency(g.revenue), fmtCurrency(g.profit),
+    g.name, String(g.invoiceCount), fmtCurrency(g.revenue),
+    ...(showCost ? [fmtCurrency(g.profit)] : []), fmtCurrency(g.sellProfit),
     String(g.paid), String(g.partial), String(g.unpaid),
   ]);
+  const colCount = showCost ? 8 : 7;
 
   return (
     <div className="space-y-6">
@@ -157,9 +176,10 @@ export const SalesByPersonReport: React.FC = () => {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className={cn('grid grid-cols-2 gap-4', showCost ? 'lg:grid-cols-5' : 'lg:grid-cols-4')}>
         <ReportKPICard label="Total Revenue"    value={totalRevenue}    prefix="LKR " icon={TrendingUp} color="bg-green-600"   />
-        <ReportKPICard label="Total Profit"     value={totalProfit}     prefix="LKR " icon={TrendingUp} color="bg-emerald-600" />
+        {showCost && <ReportKPICard label="Profit (Cost)" value={totalProfit} prefix="LKR " icon={TrendingUp} color="bg-emerald-600" />}
+        <ReportKPICard label="Profit (Selling Price)" value={totalSellProfit} prefix="LKR " icon={TrendingUp} color="bg-teal-600" />
         <ReportKPICard label="Assigned Revenue" value={assignedRevenue} prefix="LKR " icon={UserCheck}  color="bg-blue-600"    />
         <ReportKPICard label="Salespeople"      value={groups.filter(g => g.id !== 'Unassigned').length} prefix="" icon={UserCheck} color="bg-purple-600" />
       </div>
@@ -171,19 +191,19 @@ export const SalesByPersonReport: React.FC = () => {
         <table className="w-full">
           <thead>
             <tr className="border-b border-[#2b313a]">
-              {['Salesperson', 'Invoices', 'Paid', 'Partial', 'Unpaid', 'Revenue', 'Profit'].map(h => (
+              {['Salesperson', 'Invoices', 'Paid', 'Partial', 'Unpaid', 'Revenue', ...(showCost ? ['Profit (Cost)'] : []), 'Profit (Selling Price)'].map(h => (
                 <th key={h} className={cn(
                   'text-left text-[10px] font-bold text-gray-500 uppercase tracking-widest px-5 py-3',
-                  (h === 'Revenue' || h === 'Profit') && 'text-right'
+                  (h === 'Revenue' || h.startsWith('Profit')) && 'text-right'
                 )}>{h}</th>
               ))}
             </tr>
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={7} className="px-5 py-8 text-center text-gray-500 text-sm">Loading...</td></tr>
+              <tr><td colSpan={colCount} className="px-5 py-8 text-center text-gray-500 text-sm">Loading...</td></tr>
             ) : groups.length === 0 ? (
-              <tr><td colSpan={7} className="px-5 py-8 text-center text-gray-500 text-sm">No invoices for this period.</td></tr>
+              <tr><td colSpan={colCount} className="px-5 py-8 text-center text-gray-500 text-sm">No invoices for this period.</td></tr>
             ) : groups.map(g => (
               <React.Fragment key={g.id}>
                 <tr
@@ -201,20 +221,25 @@ export const SalesByPersonReport: React.FC = () => {
                   <td className="px-5 py-3 text-sm text-amber-400 font-mono">{g.partial}</td>
                   <td className="px-5 py-3 text-sm text-red-400 font-mono">{g.unpaid}</td>
                   <td className="px-5 py-3 text-sm font-bold font-mono text-right text-white">{fmtCurrency(g.revenue)}</td>
-                  <td className={cn('px-5 py-3 text-sm font-bold font-mono text-right', g.profit >= 0 ? 'text-green-400' : 'text-red-400')}>
-                    {fmtCurrency(g.profit)}
+                  {showCost && (
+                    <td className={cn('px-5 py-3 text-sm font-bold font-mono text-right', g.profit >= 0 ? 'text-green-400' : 'text-red-400')}>
+                      {fmtCurrency(g.profit)}
+                    </td>
+                  )}
+                  <td className={cn('px-5 py-3 text-sm font-bold font-mono text-right', g.sellProfit >= 0 ? 'text-green-400' : 'text-red-400')}>
+                    {fmtCurrency(g.sellProfit)}
                   </td>
                 </tr>
                 {expanded === g.id && (
                   <tr className="bg-[#0d1016]">
-                    <td colSpan={7} className="px-6 py-4">
+                    <td colSpan={colCount} className="px-6 py-4">
                       <table className="w-full">
                         <thead>
                           <tr className="border-b border-[#2b313a]">
-                            {['Date', 'Invoice', 'Customer', 'Mode', 'Status', 'Amount', 'Profit'].map(h => (
+                            {['Date', 'Invoice', 'Customer', 'Mode', 'Status', 'Amount', ...(showCost ? ['Profit (Cost)'] : []), 'Profit (Selling Price)'].map(h => (
                               <th key={h} className={cn(
                                 'text-left text-[9px] font-bold text-gray-600 uppercase tracking-widest px-3 py-2',
-                                (h === 'Amount' || h === 'Profit') && 'text-right'
+                                (h === 'Amount' || h.startsWith('Profit')) && 'text-right'
                               )}>{h}</th>
                             ))}
                           </tr>
@@ -239,8 +264,13 @@ export const SalesByPersonReport: React.FC = () => {
                                 )}>{inv.payment_status}</span>
                               </td>
                               <td className="px-3 py-2 text-xs font-bold font-mono text-right text-white">{fmtCurrency(inv.total)}</td>
-                              <td className={cn('px-3 py-2 text-xs font-bold font-mono text-right', inv.profit >= 0 ? 'text-green-400' : 'text-red-400')}>
-                                {fmtCurrency(inv.profit)}
+                              {showCost && (
+                                <td className={cn('px-3 py-2 text-xs font-bold font-mono text-right', inv.profit >= 0 ? 'text-green-400' : 'text-red-400')}>
+                                  {fmtCurrency(inv.profit)}
+                                </td>
+                              )}
+                              <td className={cn('px-3 py-2 text-xs font-bold font-mono text-right', inv.sellProfit >= 0 ? 'text-green-400' : 'text-red-400')}>
+                                {fmtCurrency(inv.sellProfit)}
                               </td>
                             </tr>
                           ))}

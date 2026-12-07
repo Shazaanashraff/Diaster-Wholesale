@@ -30,7 +30,9 @@ import {
   getRecentSales,
   getProfitExpensesTimeline,
   getCategoryDistribution,
+  getSellingPriceProfit,
 } from '../services/reportService';
+import { canSeeCostProfit } from '../utils/profit';
 import type {
   DashboardMetrics,
   TopPerformer,
@@ -55,13 +57,17 @@ export const DashboardPage: React.FC = () => {
   const [barsVisible, setBarsVisible] = useState(false);
   const [categoryDist, setCategoryDist] = useState<{ name: string; value: number }[]>([]);
   const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [sellingProfit, setSellingProfit] = useState<number | null>(null);
+  // Cost-based profit (Net Profit, the profit chart) is for admin / accountant only.
+  const showCost = canSeeCostProfit();
 
   useEffect(() => {
     const timer = setTimeout(() => setLoading(false), 600);
     getDashboardMetrics().then(setMetrics).catch(() => {});
     getTopPerformers('month').then(d => { setTopPerformers(d); setTimeout(() => setBarsVisible(true), 120); }).catch(() => {});
     getRecentSales().then(setRecentSales).catch(() => {});
-    getProfitExpensesTimeline().then(setProfitTimeline).catch(() => {});
+    if (showCost) getProfitExpensesTimeline().then(setProfitTimeline).catch(() => {});
+    getSellingPriceProfit().then(setSellingProfit).catch(() => {});
     getCategoryDistribution().then(setCategoryDist).catch(() => {});
     return () => clearTimeout(timer);
   }, []);
@@ -115,21 +121,30 @@ export const DashboardPage: React.FC = () => {
         </div>
 
         {/* METRIC TILES */}
-        <div className="pos-tile-grid pb-2 !grid-cols-1 sm:!grid-cols-2 lg:!grid-cols-3 xl:!grid-cols-5" style={{ gridTemplateColumns: 'none' }}>
+        <div className={cn('pos-tile-grid pb-2 !grid-cols-1 sm:!grid-cols-2 lg:!grid-cols-3', showCost ? 'xl:!grid-cols-6' : 'xl:!grid-cols-5')} style={{ gridTemplateColumns: 'none' }}>
           {([
             { label: 'Revenue',          value: metrics?.revenue ?? 0,       icon: DollarSign,    color: 'bg-[#d4e8f8]', currency: true,  decimals: 2, to: '/reports' },
             { label: 'Expenses',         value: metrics?.expenses ?? 0,      icon: Receipt,       color: 'bg-[#fde8c8]', currency: true,  decimals: 2, to: '/reports' },
             { label: 'Customers',        value: metrics?.customers ?? 0,     icon: Users,         color: 'bg-[#d7e5e8]', currency: false, decimals: 0, to: '/customers' },
             { label: 'Low Stock Alerts', value: metrics?.lowStockCount ?? 0, icon: AlertTriangle, color: 'bg-[#fde8c8]', currency: false, decimals: 0, to: '/inventory' },
-            {
-              label: 'Net Profit',
+            ...(showCost ? [{
+              label: 'Net Profit (Cost)',
               value: metrics?.netProfit ?? 0,
               icon: (metrics?.netProfit ?? 0) >= 0 ? TrendingUp : ArrowDownRight,
               color: (metrics?.netProfit ?? 0) >= 0 ? 'bg-[#d4f0e4]' : 'bg-[#f8d4d4]',
               currency: true,
               decimals: 2,
               to: '/reports',
-            },
+            }] : []),
+            ...(sellingProfit !== null ? [{
+              label: 'Profit (Selling Price)',
+              value: sellingProfit,
+              icon: sellingProfit >= 0 ? TrendingUp : ArrowDownRight,
+              color: sellingProfit >= 0 ? 'bg-[#d4f0e4]' : 'bg-[#f8d4d4]',
+              currency: true,
+              decimals: 2,
+              to: showCost ? '/reports' : '/sales-report',
+            }] : []),
           ] as const).map((tile, i) => (
             <button key={i} type="button" onClick={() => navigate(tile.to)} className={cn('pos-tile transition-all cursor-pointer', tile.color)} style={{ animationDelay: `${i * 60}ms` }}>
               <tile.icon size={18} />
@@ -141,8 +156,8 @@ export const DashboardPage: React.FC = () => {
 
         <div className="pos-product-grid px-1.5 overflow-y-auto pb-8 custom-scrollbar block space-y-4">
 
-          {/* PROFIT & EXPENSES CHART */}
-          <div className="pos-product-card transition-all duration-300 w-full" style={{ animationDelay: '200ms', padding: '0.8rem' }}>
+          {/* PROFIT & EXPENSES CHART (cost-based: admin / accountant only) */}
+          {showCost && <div className="pos-product-card transition-all duration-300 w-full" style={{ animationDelay: '200ms', padding: '0.8rem' }}>
             <div className="flex items-center justify-between mb-4">
               <div>
                 <p className="text-gray-400 text-xs mb-1">Last 6 Months</p>
@@ -201,7 +216,7 @@ export const DashboardPage: React.FC = () => {
                 </ResponsiveContainer>
               )}
             </div>
-          </div>
+          </div>}
 
           {/* RECENT SALES */}
           <div className="pos-product-card transition-all duration-300 w-full" style={{ animationDelay: '300ms', padding: '0.8rem' }}>

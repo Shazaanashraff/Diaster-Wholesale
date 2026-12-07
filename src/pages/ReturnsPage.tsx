@@ -7,6 +7,7 @@ import { isOverCreditLimit, getRemainingCredit } from '../utils/creditCheck';
 import type { Customer } from '../types';
 import { usePermissions } from '../utils/permissions';
 import { displayRole, fmtDateTime } from '../components/BillReturnHistory';
+import { ReturnDetailPanel } from '../components/ReturnDetailPanel';
 import { cn } from '../lib/utils';
 import {
   Search, RotateCcw, ChevronDown, ChevronUp, RefreshCw,
@@ -83,6 +84,8 @@ interface SalesReturn {
   exchange_difference: number | null;
   settlement_type: string | null;
   credit_adjustment: number;
+  /** Value of the items returned (sum of the saved line totals = returned qty x the bill's rate). */
+  return_value: number;
   customer_id: string | null;
   returned_by: string;
   created_at: string;
@@ -399,6 +402,7 @@ export const ReturnsPage: React.FC = () => {
         exchange_difference, settlement_type, credit_adjustment, returned_by, created_at,
         old_bill_override,
         location:locations(name),
+        sales_return_items(total),
         invoices!original_invoice_id(invoice_no, customer_id, customers(name))
       `)
       .order('created_at', { ascending: false })
@@ -418,6 +422,8 @@ export const ReturnsPage: React.FC = () => {
           refund_amount: Number(r.refund_amount ?? 0),
           exchange_difference: r.exchange_difference != null ? Number(r.exchange_difference) : null,
           credit_adjustment: Number(r.credit_adjustment ?? 0),
+          return_value: ((r.sales_return_items ?? []) as Array<{ total: number | string }>)
+            .reduce((sum, it) => sum + Math.abs(Number(it.total ?? 0)), 0),
         };
       }));
     }
@@ -883,6 +889,37 @@ export const ReturnsPage: React.FC = () => {
         }).eq('id', ret.id);
 
       } else if (ret.resolution_type === 'Repaired') {
+        await supabase.from('sales_returns').update({
+          status: 'Cancelled', cancelled_at: new Date().toISOString(),
+          cancelled_by: role, cancel_reason: 'Undone',
+        }).eq('id', ret.id);
+
+      } else if (ret.return_type === 'Return' && ret.status === 'Completed') {
+        // A finished cash / credit return (no repair or replace step). It used to match none of the
+        // branches above, so Undo gave the customer's credit back but left the return "Completed"
+        // and the stock on the shelf. Take the stock back out, drop the cash refund, then cancel.
+        const { data: retItems } = await supabase
+          .from('sales_return_items')
+          .select('product_id, return_cartons, return_pieces')
+          .eq('return_id', ret.id);
+        for (const item of (retItems ?? []) as Array<{ product_id: string; return_cartons: number; return_pieces: number }>) {
+          const { data: prod } = await supabase
+            .from('products').select('pieces_per_carton').eq('id', item.product_id).single();
+          const ppc = Number((prod as { pieces_per_carton?: number } | null)?.pieces_per_carton ?? 1) || 1;
+          const units = item.return_cartons * ppc + item.return_pieces;
+          if (units > 0) await deductStock(item.product_id, units);
+        }
+        if (ret.refund_amount > 0) {
+          const { data: refundRow } = await supabase
+            .from('payments')
+            .select('id')
+            .eq('invoice_id', ret.original_invoice_id)
+            .eq('amount', -Math.abs(ret.refund_amount))
+            .like('reference', 'RETURN-%')
+            .limit(1);
+          const refundId = (refundRow ?? [])[0]?.id as string | undefined;
+          if (refundId) await supabase.from('payments').delete().eq('id', refundId);
+        }
         await supabase.from('sales_returns').update({
           status: 'Cancelled', cancelled_at: new Date().toISOString(),
           cancelled_by: role, cancel_reason: 'Undone',
@@ -1412,7 +1449,7 @@ export const ReturnsPage: React.FC = () => {
                     )}>
                       {ret.resolution_type === 'Replaced' && ret.exchange_difference != null
                         ? `Loss ${fmt(Math.abs(ret.exchange_difference))}`
-                        : fmt(ret.refund_amount)}
+                        : fmt(ret.return_value)}
                     </p>
                     <p className="text-[13px] text-gray-600">{fmtDateTime(ret.created_at)}</p>
                   </div>
@@ -1434,9 +1471,6 @@ export const ReturnsPage: React.FC = () => {
                         ret.resolution_type
                           ? { label: 'Resolution', value: ret.resolution_type, cls: 'text-green-400' }
                           : null,
-                        ret.settlement_type
-                          ? { label: 'Settlement', value: ret.settlement_type, cls: 'text-blue-400' }
-                          : null,
                         ret.resolution_type === 'Replaced' && ret.exchange_difference != null
                           ? { label: 'Replacement Loss', value: fmt(Math.abs(ret.exchange_difference)), cls: 'text-red-400 font-mono' }
                           : null,
@@ -1447,6 +1481,8 @@ export const ReturnsPage: React.FC = () => {
                         </div>
                       ))}
                     </div>
+
+                    <ReturnDetailPanel ret={ret} />
 
                     <div className="flex gap-2 flex-wrap">
                       {ret.status === 'Pending' && ret.return_type === 'Return' && (

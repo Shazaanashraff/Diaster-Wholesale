@@ -1,3 +1,4 @@
+import type { LedgerReturn } from '../utils/returnLedger';
 // ============================================================
 // Diastar ERP — TypeScript Interfaces
 // Maps 1:1 to Supabase tables and views
@@ -67,6 +68,8 @@ export interface Invoice {
   notes?: string;
   created_at?: string;
   updated_at?: string;
+  /** Returns / exchanges taken on this bill (only when loaded with the customer ledger). */
+  sales_returns?: LedgerReturn[];
 }
 
 export interface InvoiceItem {

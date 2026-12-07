@@ -12,6 +12,7 @@ import { ReportKPICard } from './shared/ReportKPICard';
 import { EditInvoiceModal } from './shared/EditInvoiceModal';
 import { cn } from '../../lib/utils';
 import { getCurrentRole } from '../../utils/permissions';
+import { canSeeCostProfit, listPriceFor, profitFromSellingPrice } from '../../utils/profit';
 import { POSSaleReceipt, splitInvoiceLinesForReceipt, exchangeForFromNotes, type SaleReceiptData } from '../../components/POSSaleReceipt';
 import { TrendingUp, RotateCcw, Wallet, CreditCard, Smartphone, Building2, RefreshCw, XCircle, Eye, Printer, X, ArrowLeftRight, Search, Edit2 } from 'lucide-react';
 
@@ -39,7 +40,7 @@ interface DetailItem {
   batch_id: string | null;
   products: {
     id: string; name: string; item_code: string; pieces_per_carton: number;
-    wholesale_price: number; retail_price: number; cost_price: number; model: string; category: string;
+    wholesale_price: number; retail_price: number; cost_price?: number; model: string; category: string;
     created_at: string; updated_at: string;
   } | null;
 }
@@ -124,6 +125,9 @@ export const DailySalesReport: React.FC = () => {
 
   useEffect(() => { load(); }, [period, customFrom, customTo]);
 
+  // Cashiers never get cost price (or profit from cost): it is not even fetched for them.
+  const showCost = canSeeCostProfit();
+
   async function openDetail(inv: InvoiceRow) {
     setDetailInvoice(inv);
     setDetailItems([]);
@@ -133,7 +137,7 @@ export const DailySalesReport: React.FC = () => {
     const [itemsRes, paymentsRes] = await Promise.all([
       supabase
         .from('invoice_items')
-        .select('cartons, pieces, unit_price, total, batch_id, products(id, name, item_code, pieces_per_carton, wholesale_price, retail_price, cost_price, model, category, created_at, updated_at)')
+        .select(`cartons, pieces, unit_price, total, batch_id, products(id, name, item_code, pieces_per_carton, wholesale_price, retail_price, ${showCost ? 'cost_price, ' : ''}model, category, created_at, updated_at)`)
         .eq('invoice_id', inv.id),
       supabase
         .from('payments')
@@ -529,12 +533,13 @@ export const DailySalesReport: React.FC = () => {
                           <th className="text-right text-[10px] font-bold text-gray-500 uppercase tracking-widest px-3 py-2.5">Unit Price</th>
                           <th className="text-right text-[10px] font-bold text-gray-500 uppercase tracking-widest px-3 py-2.5">Discount</th>
                           <th className="text-right text-[10px] font-bold text-gray-500 uppercase tracking-widest px-3 py-2.5">Subtotal</th>
-                          <th className="text-right text-[10px] font-bold text-gray-500 uppercase tracking-widest px-4 py-2.5">Profit</th>
+                          {showCost && <th className="text-right text-[10px] font-bold text-gray-500 uppercase tracking-widest px-3 py-2.5">Profit (Cost)</th>}
+                          <th className="text-right text-[10px] font-bold text-gray-500 uppercase tracking-widest px-4 py-2.5">Profit (Selling Price)</th>
                         </tr>
                       </thead>
                       <tbody>
                         {detailItems.length === 0 ? (
-                          <tr><td colSpan={6} className="px-4 py-6 text-center text-gray-500 text-xs">No items found</td></tr>
+                          <tr><td colSpan={showCost ? 7 : 6} className="px-4 py-6 text-center text-gray-500 text-xs">No items found</td></tr>
                         ) : (() => {
                           const _invDisc = Number(detailInvoice.discount ?? 0);
                           const _lineSum = detailItems.filter(it => it.unit_price >= 0).reduce((s, it) => s + it.total, 0);
@@ -544,10 +549,13 @@ export const DailySalesReport: React.FC = () => {
                           const totalPieces = item.cartons * ppc + item.pieces;
                           const grossAmt = Math.abs(item.unit_price) * totalPieces;
                           const lineDiscount = isReturned ? 0 : Math.max(0, grossAmt - item.total);
-                          // Profit = selling price − COST price (same as the Sales Profit report).
+                          // Profit from cost = sold price − COST price (same as the Sales Profit report).
+                          // Profit from selling price = sold price − the product's selling (list) price.
                           const baselinePrice = item.products?.cost_price ?? 0;
                           const proportionalDisc = _lineSum > 0 && !isReturned ? _invDisc * (item.total / _lineSum) : 0;
-                          const profit = isReturned ? 0 : (item.total - proportionalDisc) - baselinePrice * totalPieces;
+                          const soldAmount = item.total - proportionalDisc;
+                          const profit = isReturned ? 0 : soldAmount - baselinePrice * totalPieces;
+                          const sellProfit = isReturned ? 0 : profitFromSellingPrice(soldAmount, listPriceFor(detailInvoice.mode, item.products), totalPieces);
                           return (
                             <tr key={i} className={cn('border-b border-[#2b313a]/60 transition-colors', isReturned ? 'bg-amber-500/5 hover:bg-amber-500/10' : 'hover:bg-[#1d222a]')}>
                               <td className="px-4 py-2.5">
@@ -574,10 +582,17 @@ export const DailySalesReport: React.FC = () => {
                               <td className="px-3 py-2.5 text-right text-sm font-bold font-mono" style={{ color: isReturned ? '#f59e0b' : '#ffffff' }}>
                                 {isReturned ? `−${fmtCurrency(Math.abs(item.total))}` : fmtCurrency(item.total)}
                               </td>
+                              {showCost && (
+                                <td className="px-3 py-2.5 text-right text-xs font-mono">
+                                  {isReturned
+                                    ? <span className="text-gray-600">—</span>
+                                    : <span className={profit >= 0 ? 'text-green-400' : 'text-red-400'}>{fmtCurrency(profit)}</span>}
+                                </td>
+                              )}
                               <td className="px-4 py-2.5 text-right text-xs font-mono">
                                 {isReturned
                                   ? <span className="text-gray-600">—</span>
-                                  : <span className={profit >= 0 ? 'text-green-400' : 'text-red-400'}>{fmtCurrency(profit)}</span>}
+                                  : <span className={sellProfit >= 0 ? 'text-green-400' : 'text-red-400'}>{fmtCurrency(sellProfit)}</span>}
                               </td>
                             </tr>
                           );
@@ -594,15 +609,20 @@ export const DailySalesReport: React.FC = () => {
                   {(() => {
                     const _invDisc = Number(detailInvoice.discount ?? 0);
                     const _lineSum = detailItems.filter(it => it.unit_price >= 0).reduce((s, it) => s + it.total, 0);
-                    const totalProfit = detailItems
-                      .filter(it => it.unit_price >= 0)
-                      .reduce((s, it) => {
-                        const ppc = it.products?.pieces_per_carton || 1;
-                        const qty = it.cartons * ppc + it.pieces;
-                        const proportionalDisc = _lineSum > 0 ? _invDisc * (it.total / _lineSum) : 0;
-                        const baselinePrice = it.products?.cost_price ?? 0;
-                        return s + (it.total - proportionalDisc) - baselinePrice * qty;
-                      }, 0);
+                    const soldLines = detailItems.filter(it => it.unit_price >= 0);
+                    const totalProfit = soldLines.reduce((s, it) => {
+                      const ppc = it.products?.pieces_per_carton || 1;
+                      const qty = it.cartons * ppc + it.pieces;
+                      const proportionalDisc = _lineSum > 0 ? _invDisc * (it.total / _lineSum) : 0;
+                      const baselinePrice = it.products?.cost_price ?? 0;
+                      return s + (it.total - proportionalDisc) - baselinePrice * qty;
+                    }, 0);
+                    const totalSellProfit = soldLines.reduce((s, it) => {
+                      const ppc = it.products?.pieces_per_carton || 1;
+                      const qty = it.cartons * ppc + it.pieces;
+                      const proportionalDisc = _lineSum > 0 ? _invDisc * (it.total / _lineSum) : 0;
+                      return s + profitFromSellingPrice(it.total - proportionalDisc, listPriceFor(detailInvoice.mode, it.products), qty);
+                    }, 0);
                     return (
                       <div className="grid grid-cols-2 gap-4">
                         <div className="rounded-xl border border-[#2b313a] p-4 space-y-2">
@@ -621,9 +641,15 @@ export const DailySalesReport: React.FC = () => {
                             <span className="text-white">Net Total</span>
                             <span className="text-white font-mono">{fmtCurrency(Number(detailInvoice.total))}</span>
                           </div>
-                          <div className="flex justify-between text-xs border-t border-[#2b313a] pt-2">
-                            <span className="text-gray-400">Profit</span>
-                            <span className={cn('font-mono font-semibold', totalProfit >= 0 ? 'text-green-400' : 'text-red-400')}>{fmtCurrency(totalProfit)}</span>
+                          {showCost && (
+                            <div className="flex justify-between text-xs border-t border-[#2b313a] pt-2">
+                              <span className="text-gray-400">Profit (Cost)</span>
+                              <span className={cn('font-mono font-semibold', totalProfit >= 0 ? 'text-green-400' : 'text-red-400')}>{fmtCurrency(totalProfit)}</span>
+                            </div>
+                          )}
+                          <div className={cn('flex justify-between text-xs pt-2', showCost ? '' : 'border-t border-[#2b313a]')}>
+                            <span className="text-gray-400">Profit (Selling Price)</span>
+                            <span className={cn('font-mono font-semibold', totalSellProfit >= 0 ? 'text-green-400' : 'text-red-400')}>{fmtCurrency(totalSellProfit)}</span>
                           </div>
                         </div>
                         <div className="rounded-xl border border-[#2b313a] p-4 space-y-2">

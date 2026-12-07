@@ -6,8 +6,10 @@ import { type ReportPeriod, getReportDateRange, fmtCurrency, signedSaleUnits } f
 import { ReportTable } from './shared/ReportTable';
 import { DateRangePicker } from './shared/DateRangePicker';
 import { ExportBar } from './shared/ExportBar';
+import { canSeeCostProfit, listPriceFor } from '../../utils/profit';
 
 export const SalesByProductReport: React.FC = () => {
+  const showCost = canSeeCostProfit();
   const [period, setPeriod] = useState<ReportPeriod>('month');
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
@@ -22,7 +24,7 @@ export const SalesByProductReport: React.FC = () => {
       const items = await fetchAllRows<any>((lo, hi) => {
         let query = supabase
           .from('invoice_items')
-          .select('product_id, total, cartons, pieces, unit_price, products(name, pieces_per_carton, cost_price), invoices(payment_status, subtotal, discount)');
+          .select(`product_id, total, cartons, pieces, unit_price, products(name, pieces_per_carton, wholesale_price, retail_price${showCost ? ', cost_price' : ''}), invoices(payment_status, subtotal, discount, mode)`);
         if (from) query = query.gte('created_at', from);
         if (to) query = query.lte('created_at', to);
         return query.order('id').range(lo, hi);
@@ -48,16 +50,18 @@ export const SalesByProductReport: React.FC = () => {
         const netRevenue = Number(item.total) * (1 - discountRatio);
 
         if (!map[id]) {
-          map[id] = { name: prod?.name || 'Unknown', totalSold: 0, revenue: 0, totalCost: 0 };
+          map[id] = { name: prod?.name || 'Unknown', totalSold: 0, revenue: 0, totalCost: 0, listValue: 0 };
         }
         map[id].totalSold += totalPieces;
         map[id].revenue += netRevenue;
         map[id].totalCost += unitCost * totalPieces;
+        map[id].listValue += listPriceFor(inv.mode, prod) * totalPieces;
       });
 
       const rows = Object.values(map).map((r: any) => ({
         ...r,
         profit: r.revenue - r.totalCost,
+        sellProfit: r.revenue - r.listValue,
         profitMargin: r.revenue > 0 ? ((r.revenue - r.totalCost) / r.revenue) * 100 : 0,
       }));
 
@@ -71,11 +75,17 @@ export const SalesByProductReport: React.FC = () => {
     return q ? allData.filter(r => String(r.name).toLowerCase().includes(q)) : allData;
   }, [allData, search]);
 
-  const headers = ['Product', 'Total Pieces Sold', 'Total Revenue', 'Total Cost of Goods', 'Total Profit', 'Profit Margin %'];
+  const headers = [
+    'Product', 'Total Pieces Sold', 'Total Revenue',
+    ...(showCost ? ['Total Cost of Goods', 'Profit (Cost)'] : []),
+    'Profit (Selling Price)',
+    ...(showCost ? ['Profit Margin %'] : []),
+  ];
   const rows = data.map(r => [
     r.name, r.totalSold, fmtCurrency(r.revenue),
-    fmtCurrency(r.totalCost), fmtCurrency(r.profit),
-    `${r.profitMargin.toFixed(1)}%`
+    ...(showCost ? [fmtCurrency(r.totalCost), fmtCurrency(r.profit)] : []),
+    fmtCurrency(r.sellProfit),
+    ...(showCost ? [`${r.profitMargin.toFixed(1)}%`] : []),
   ]);
 
   return (
@@ -103,17 +113,24 @@ export const SalesByProductReport: React.FC = () => {
           { header: 'Product Name', accessor: 'name' },
           { header: 'Total Pieces Sold', accessor: 'totalSold', className: 'text-center' },
           { header: 'Total Revenue', accessor: (r) => fmtCurrency(r.revenue), className: 'text-right font-mono text-white' },
-          { header: 'Total Cost of Goods', accessor: (r) => fmtCurrency(r.totalCost), className: 'text-right font-mono' },
-          { header: 'Total Profit', accessor: (r) => (
-            <span className={r.profit >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
-              {fmtCurrency(r.profit)}
+          ...(showCost ? [
+            { header: 'Total Cost of Goods', accessor: (r: any) => fmtCurrency(r.totalCost), className: 'text-right font-mono' },
+            { header: 'Profit (Cost)', accessor: (r: any) => (
+              <span className={r.profit >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
+                {fmtCurrency(r.profit)}
+              </span>
+            ), className: 'text-right' },
+          ] : []),
+          { header: 'Profit (Selling Price)', accessor: (r) => (
+            <span className={r.sellProfit >= 0 ? 'text-green-400 font-bold' : 'text-red-400 font-bold'}>
+              {fmtCurrency(r.sellProfit)}
             </span>
           ), className: 'text-right' },
-          { header: 'Profit Margin %', accessor: (r) => (
+          ...(showCost ? [{ header: 'Profit Margin %', accessor: (r: any) => (
             <span className={r.profitMargin >= 0 ? 'text-green-400' : 'text-red-400'}>
               {r.profitMargin.toFixed(1)}%
             </span>
-          ), className: 'text-right' },
+          ), className: 'text-right' }] : []),
         ]}
         data={data}
         emptyMessage="No product sales found for this period."
