@@ -13,6 +13,12 @@ async function generateReturnReference(): Promise<string> {
   return data as string;
 }
 
+/** True when Postgres/PostgREST complains about a column the migration has not added yet. */
+function isMissingColumn(err: { message?: string } | null | undefined, ...cols: string[]): boolean {
+  const m = (err?.message ?? '').toLowerCase();
+  return cols.some(c => m.includes(c)) && (m.includes('column') || m.includes('schema cache'));
+}
+
 // ── Fetch ──────────────────────────────────────────────────────────────────────
 
 export async function getSupplierReturns(supplierId?: string): Promise<SupplierReturn[]> {
@@ -58,13 +64,17 @@ export interface NewReturnItemInput {
 
 export interface CreateReturnInput {
   supplier_id: string;
-  purchase_id?: string;
+  /** Required: every supplier return must be tied to the PO it came from. */
+  purchase_id: string;
   return_type: 'return' | 'exchange';
   notes?: string;
+  /** Who raised it (role label), shown on the return. */
+  created_by?: string;
   items: NewReturnItemInput[];
 }
 
 export async function createSupplierReturn(input: CreateReturnInput): Promise<SupplierReturn> {
+  if (!input.purchase_id) throw new Error('Select the purchase order this return came from.');
   const reference = await generateReturnReference();
 
   // Validate return quantities against received quantities on linked purchase
@@ -105,22 +115,27 @@ export async function createSupplierReturn(input: CreateReturnInput): Promise<Su
     else settlement_type = 'refund'; // supplier owes us (default, can be changed to credit_note)
   }
 
-  const { data: ret, error: re } = await supabase
+  const baseRow = {
+    reference,
+    supplier_id: input.supplier_id,
+    purchase_id: input.purchase_id,
+    return_type: input.return_type,
+    status: 'pending',
+    return_value_lkr,
+    replacement_value_lkr,
+    difference_lkr,
+    settlement_type,
+    notes: input.notes ?? '',
+  };
+  let { data: ret, error: re } = await supabase
     .from('supplier_returns')
-    .insert({
-      reference,
-      supplier_id: input.supplier_id,
-      purchase_id: input.purchase_id ?? null,
-      return_type: input.return_type,
-      status: 'pending',
-      return_value_lkr,
-      replacement_value_lkr,
-      difference_lkr,
-      settlement_type,
-      notes: input.notes ?? '',
-    })
+    .insert({ ...baseRow, created_by: input.created_by ?? null })
     .select()
     .single();
+  // Migration 20261209000000 not applied yet: save without the "who" column.
+  if (re && isMissingColumn(re, 'created_by')) {
+    ({ data: ret, error: re } = await supabase.from('supplier_returns').insert(baseRow).select().single());
+  }
   if (re) throw new Error(re.message);
 
   const returnId = (ret as SupplierReturn).id;
@@ -158,17 +173,19 @@ export async function createSupplierReturn(input: CreateReturnInput): Promise<Su
 export async function completeSupplierReturn(
   returnId: string,
   settlementType: 'payable' | 'refund' | 'credit_note' | 'even',
-  settlementNotes?: string
+  settlementNotes?: string,
+  completedBy?: string
 ): Promise<void> {
-  const { error } = await supabase
+  // The database trigger moves the stock and posts the debit note (credit_lkr) in this same update.
+  const base = { status: 'completed', settlement_type: settlementType, settlement_notes: settlementNotes ?? '' };
+  let { error } = await supabase
     .from('supplier_returns')
-    .update({
-      status: 'completed',
-      settlement_type: settlementType,
-      settlement_notes: settlementNotes ?? '',
-    })
+    .update({ ...base, completed_by: completedBy ?? null })
     .eq('id', returnId)
     .eq('status', 'pending');
+  if (error && isMissingColumn(error, 'completed_by')) {
+    ({ error } = await supabase.from('supplier_returns').update(base).eq('id', returnId).eq('status', 'pending'));
+  }
   if (error) throw new Error(error.message);
 
   // Audit log
@@ -177,7 +194,7 @@ export async function completeSupplierReturn(
     record_id: returnId,
     action: 'COMPLETE',
     new_values: { status: 'completed', settlement_type: settlementType },
-    user_label: 'System',
+    user_label: completedBy ?? 'System',
     notes: 'Return/Exchange completed — stock updated',
   });
 }

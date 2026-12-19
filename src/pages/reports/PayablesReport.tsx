@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
+import { getSupplierReturnCreditTotals } from '../../services/supplierService';
 import { fmtCurrency, fmtDate } from '../../utils/reportUtils';
 import { ReportTable } from './shared/ReportTable';
 import { ExportBar } from './shared/ExportBar';
@@ -9,7 +10,7 @@ import { cn } from '../../lib/utils';
 
 interface PayableRow {
   supplierId: string; supplierName: string; purchaseCount: number;
-  totalBilled: number; totalPaid: number; outstanding: number; lastPurchase: string;
+  totalBilled: number; totalPaid: number; totalReturned: number; outstanding: number; lastPurchase: string;
 }
 
 export const PayablesReport: React.FC = () => {
@@ -17,7 +18,7 @@ export const PayablesReport: React.FC = () => {
 
   useEffect(() => {
     async function load() {
-      const [purchasesRes, paymentsRes] = await Promise.all([
+      const [purchasesRes, paymentsRes, returnCredits] = await Promise.all([
         supabase
           .from('purchases')
           .select('id, supplier_id, total_lkr, created_at, suppliers(name)')
@@ -25,6 +26,7 @@ export const PayablesReport: React.FC = () => {
         supabase
           .from('supplier_payments')
           .select('supplier_id, amount'),
+        getSupplierReturnCreditTotals(),
       ]);
 
       const paidBySupplier: Record<string, number> = {};
@@ -36,14 +38,15 @@ export const PayablesReport: React.FC = () => {
       for (const po of (purchasesRes.data ?? []) as any[]) {
         const sid = po.supplier_id ?? 'unknown';
         const name = po.suppliers?.name ?? 'Unknown Supplier';
-        if (!map[sid]) map[sid] = { supplierId: sid, supplierName: name, purchaseCount: 0, totalBilled: 0, totalPaid: 0, outstanding: 0, lastPurchase: po.created_at };
+        if (!map[sid]) map[sid] = { supplierId: sid, supplierName: name, purchaseCount: 0, totalBilled: 0, totalPaid: 0, totalReturned: 0, outstanding: 0, lastPurchase: po.created_at };
         map[sid].purchaseCount++;
         map[sid].totalBilled += Number(po.total_lkr);
         if (po.created_at > map[sid].lastPurchase) map[sid].lastPurchase = po.created_at;
       }
       for (const row of Object.values(map)) {
         row.totalPaid    = paidBySupplier[row.supplierId] ?? 0;
-        row.outstanding  = Math.max(0, row.totalBilled - row.totalPaid);
+        row.totalReturned = returnCredits[row.supplierId] ?? 0;
+        row.outstanding  = Math.max(0, row.totalBilled - row.totalPaid - row.totalReturned);
       }
       setRows(Object.values(map).sort((a, b) => b.outstanding - a.outstanding));
     }
@@ -53,8 +56,8 @@ export const PayablesReport: React.FC = () => {
   const totalOutstanding = rows.reduce((s, r) => s + r.outstanding, 0);
   const totalBilled      = rows.reduce((s, r) => s + r.totalBilled, 0);
 
-  const exportHeaders = ['Supplier', 'POs', 'Total Billed (LKR)', 'Paid (LKR)', 'Outstanding (LKR)', 'Last Purchase'];
-  const exportRows = rows.map(r => [r.supplierName, r.purchaseCount, fmtCurrency(r.totalBilled), fmtCurrency(r.totalPaid), fmtCurrency(r.outstanding), fmtDate(r.lastPurchase)]);
+  const exportHeaders = ['Supplier', 'POs', 'Total Billed (LKR)', 'Paid (LKR)', 'Returns (LKR)', 'Outstanding (LKR)', 'Last Purchase'];
+  const exportRows = rows.map(r => [r.supplierName, r.purchaseCount, fmtCurrency(r.totalBilled), fmtCurrency(r.totalPaid), fmtCurrency(r.totalReturned), fmtCurrency(r.outstanding), fmtDate(r.lastPurchase)]);
 
   return (
     <div className="space-y-6">
@@ -74,6 +77,7 @@ export const PayablesReport: React.FC = () => {
           { header: 'POs',            accessor: (r: PayableRow) => r.purchaseCount, className: 'text-center' },
           { header: 'Total Billed',   accessor: (r: PayableRow) => fmtCurrency(r.totalBilled), className: 'text-right font-mono' },
           { header: 'Paid',           accessor: (r: PayableRow) => fmtCurrency(r.totalPaid), className: 'text-right font-mono text-green-400' },
+          { header: 'Returns',        accessor: (r: PayableRow) => fmtCurrency(r.totalReturned), className: 'text-right font-mono text-amber-400' },
           { header: 'Outstanding',    accessor: (r: PayableRow) => (
             <span className={cn('font-bold font-mono', r.outstanding > 0 ? 'text-red-400' : 'text-green-400')}>
               {fmtCurrency(r.outstanding)}

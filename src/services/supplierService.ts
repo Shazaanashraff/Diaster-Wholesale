@@ -1,11 +1,47 @@
 import { supabase } from '../lib/supabase';
-import type { Supplier, SupplierPayment, Location } from '../types';
+import type { Supplier, SupplierPayment, SupplierReturn, Location } from '../types';
 
 export interface SupplierWithBalance extends Supplier {
   total_purchased: number;
   total_paid: number;
+  /** Credit from completed supplier returns (debit notes) already taken off the balance. */
+  total_returned: number;
   outstanding: number;
   advance_balance: number;
+}
+
+const RETURN_LIST_COLUMNS =
+  'id, reference, supplier_id, purchase_id, return_type, status, return_value_lkr, replacement_value_lkr, difference_lkr, settlement_type, created_at, completed_at, purchases(reference)';
+
+type ReturnCreditRow = Pick<SupplierReturn, 'id' | 'reference' | 'supplier_id' | 'purchase_id' | 'return_type' | 'status'
+  | 'return_value_lkr' | 'replacement_value_lkr' | 'difference_lkr' | 'settlement_type' | 'created_at' | 'completed_at'
+  | 'credit_lkr' | 'purchases'> & { item_count?: number };
+
+/**
+ * Supplier returns with the credit each one posted to the balance.
+ * Falls back to "no credit" if migration 20261209000000 (credit_lkr) is not applied yet,
+ * so the Suppliers screen keeps working with the old (purchases - payments) balance.
+ */
+async function fetchSupplierReturns(supplierId?: string): Promise<ReturnCreditRow[]> {
+  const run = async (cols: string) => {
+    let q = supabase.from('supplier_returns').select(cols).order('created_at', { ascending: false });
+    if (supplierId) q = q.eq('supplier_id', supplierId);
+    return q;
+  };
+  let { data, error } = await run(`${RETURN_LIST_COLUMNS}, credit_lkr, supplier_return_items(id)`);
+  if (error) ({ data, error } = await run(`${RETURN_LIST_COLUMNS}, supplier_return_items(id)`));
+  if (error) return [];
+  return ((data ?? []) as any[]).map(r => ({
+    ...r,
+    credit_lkr: Number(r.credit_lkr ?? 0),
+    purchases: Array.isArray(r.purchases) ? r.purchases[0] : r.purchases,
+    item_count: Array.isArray(r.supplier_return_items) ? r.supplier_return_items.length : 0,
+  })) as ReturnCreditRow[];
+}
+
+/** Only completed returns carry credit; pending and cancelled ones never touch the balance. */
+function creditOf(r: Pick<ReturnCreditRow, 'status' | 'credit_lkr'>): number {
+  return r.status === 'completed' ? Number(r.credit_lkr ?? 0) : 0;
 }
 
 function normalizePurchaseTotal(p: { total_lkr?: number; total_rmb?: number; exchange_rate?: number }): number {
@@ -33,11 +69,12 @@ export async function getLocations(): Promise<Location[]> {
 }
 
 export async function getSuppliers(): Promise<SupplierWithBalance[]> {
-  const [{ data: suppliers }, { data: purchaseTotals }, { data: paymentTotals }] =
+  const [{ data: suppliers }, { data: purchaseTotals }, { data: paymentTotals }, returnRows] =
     await Promise.all([
       supabase.from('suppliers').select(SUPPLIER_COLUMNS).eq('is_active', true).order('name', { ascending: true }),
       supabase.from('purchases').select('supplier_id, total_lkr, total_rmb, exchange_rate').neq('status', 'draft').neq('status', 'cancelled'),
       supabase.from('supplier_payments').select('supplier_id, amount'),
+      fetchSupplierReturns(),
     ]);
 
   const purchased: Record<string, number> = {};
@@ -48,16 +85,23 @@ export async function getSuppliers(): Promise<SupplierWithBalance[]> {
   for (const p of paymentTotals ?? []) {
     paid[p.supplier_id] = (paid[p.supplier_id] ?? 0) + Number(p.amount);
   }
+  const returned: Record<string, number> = {};
+  for (const r of returnRows) {
+    returned[r.supplier_id] = (returned[r.supplier_id] ?? 0) + creditOf(r);
+  }
 
   return (suppliers ?? []).map((s) => {
     const tp = purchased[s.id] ?? 0;
     const tpaid = paid[s.id] ?? 0;
+    const tret = returned[s.id] ?? 0;
+    // outstanding = purchases - payments - returns
     return {
       ...(s as Supplier),
       total_purchased: tp,
       total_paid: tpaid,
-      outstanding: Math.max(0, tp - tpaid),
-      advance_balance: Math.max(0, tpaid - tp),
+      total_returned: tret,
+      outstanding: Math.max(0, tp - tpaid - tret),
+      advance_balance: Math.max(0, tpaid + tret - tp),
     };
   });
 }
@@ -146,14 +190,28 @@ export interface SupplierLedger {
     item_count: number;
   }>;
   payments: SupplierPayment[];
+  returns: ReturnCreditRow[];
   total_purchased: number;
   total_paid: number;
+  total_returned: number;
   outstanding: number;
   advance_balance: number;
 }
 
+export { creditOf as supplierReturnCredit };
+export type { ReturnCreditRow as SupplierLedgerReturn };
+
+/** Credit from completed returns, per supplier id (for reports that rebuild the payable). */
+export async function getSupplierReturnCreditTotals(): Promise<Record<string, number>> {
+  const totals: Record<string, number> = {};
+  for (const r of await fetchSupplierReturns()) {
+    totals[r.supplier_id] = (totals[r.supplier_id] ?? 0) + creditOf(r);
+  }
+  return totals;
+}
+
 export async function getSupplierLedger(supplierId: string): Promise<SupplierLedger> {
-  const [{ data: purchases }, { data: payments }] = await Promise.all([
+  const [{ data: purchases }, { data: payments }, returns] = await Promise.all([
     supabase
       .from('purchases')
       .select('id, reference, status, total_rmb, total_lkr, exchange_rate, created_at, purchase_items(id)')
@@ -164,6 +222,7 @@ export async function getSupplierLedger(supplierId: string): Promise<SupplierLed
       .select('*, purchases(reference)')
       .eq('supplier_id', supplierId)
       .order('paid_at', { ascending: false }),
+    fetchSupplierReturns(supplierId),
   ]);
 
   const purchaseRows = (purchases ?? []).map((p: any) => ({
@@ -177,14 +236,17 @@ export async function getSupplierLedger(supplierId: string): Promise<SupplierLed
     .reduce((sum, p) => sum + Number(p.total_lkr), 0);
 
   const total_paid = (payments ?? []).reduce((sum, p) => sum + Number(p.amount), 0);
+  const total_returned = returns.reduce((sum, r) => sum + creditOf(r), 0);
 
   return {
     purchases: purchaseRows,
     payments: (payments ?? []) as SupplierPayment[],
+    returns,
     total_purchased,
     total_paid,
-    outstanding: Math.max(0, total_purchased - total_paid),
-    advance_balance: Math.max(0, total_paid - total_purchased),
+    total_returned,
+    outstanding: Math.max(0, total_purchased - total_paid - total_returned),
+    advance_balance: Math.max(0, total_paid + total_returned - total_purchased),
   };
 }
 

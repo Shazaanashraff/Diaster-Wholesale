@@ -8,6 +8,7 @@ import {
   getSuppliers, createSupplier, updateSupplier, archiveSupplier,
   getSupplierLedger, recordSupplierPaymentFull,
   updateSupplierPaymentNotes, deleteSupplierPayment,
+  supplierReturnCredit,
   type SupplierWithBalance, type SupplierLedger,
 } from '../services/supplierService';
 import type { Supplier, SupplierPayment } from '../types';
@@ -15,6 +16,7 @@ import { ConfirmModal } from '../components/ConfirmModal';
 import { PaymentMethodSelector, type PaymentLineData } from '../components/PaymentMethodSelector';
 import { cn } from '../lib/utils';
 import { exportToXLSX } from '../utils/reportUtils';
+import { SupplierReturnDetailModal } from '../components/SupplierReturnDetailModal';
 
 const fmt = (n: number) =>
   'LKR ' + Number(n).toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -44,7 +46,8 @@ export const SuppliersPage: React.FC = () => {
   const [drawerSupplier, setDrawerSupplier] = useState<SupplierWithBalance | null>(null);
   const [ledger, setLedger] = useState<SupplierLedger | null>(null);
   const [ledgerLoading, setLedgerLoading] = useState(false);
-  const [ledgerTab, setLedgerTab] = useState<'purchases' | 'payments'>('purchases');
+  const [ledgerTab, setLedgerTab] = useState<'purchases' | 'payments' | 'returns'>('purchases');
+  const [viewReturnId, setViewReturnId] = useState<string | null>(null);
 
   // Add/Edit modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -112,11 +115,16 @@ export const SuppliersPage: React.FC = () => {
       ['Date', 'Amount (LKR)', 'Method', 'Cheque No.', 'Bank', 'Purchase', 'Notes'],
       ...ledger.payments.map(p => [d(p.paid_at), r2(p.amount), p.method.replace('_', ' '), p.cheque_number ?? '', p.bank_name ?? '', p.purchases?.reference ?? 'General', p.notes ?? '']),
     ];
+    const returns: (string | number | null)[][] = [
+      ['Reference', 'Date', 'PO', 'Type', 'Status', 'Items', 'Return Value (LKR)', 'Replacement (LKR)', 'Credit to Balance (LKR)'],
+      ...ledger.returns.map(r => [r.reference, d(r.created_at), r.purchases?.reference ?? 'Not linked', r.return_type, r.status, r.item_count ?? 0, r2(r.return_value_lkr), r2(r.replacement_value_lkr), r2(supplierReturnCredit(r))]),
+    ];
     const summary: (string | number | null)[][] = [
       [`Supplier Ledger — ${drawerSupplier.name}`],
       [],
       ['Total Purchased (LKR)', r2(ledger.total_purchased)],
       ['Total Paid (LKR)', r2(ledger.total_paid)],
+      ['Returns Credited (LKR)', r2(ledger.total_returned)],
       ['Outstanding (LKR)', r2(ledger.outstanding)],
       ['Advance Balance (LKR)', r2(ledger.advance_balance)],
     ];
@@ -124,6 +132,7 @@ export const SuppliersPage: React.FC = () => {
       { name: 'Summary', rows: summary, colWidths: [28, 18] },
       { name: 'Purchases', rows: purchases, colWidths: [14, 12, 14, 8, 14, 14, 16] },
       { name: 'Payments', rows: payments, colWidths: [12, 16, 14, 14, 18, 14, 36] },
+      { name: 'Returns', rows: returns, colWidths: [12, 12, 12, 10, 12, 8, 18, 18, 22] },
     ]);
   }
 
@@ -420,7 +429,7 @@ export const SuppliersPage: React.FC = () => {
         <>
           <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm" onClick={() => setDrawerSupplier(null)} />
           <div
-            className="fixed right-0 top-0 h-full z-[110] w-full max-w-[520px] bg-[#111315] border-l border-[#2b313a] flex flex-col shadow-2xl"
+            className="fixed right-0 top-0 h-full z-[110] w-full max-w-[600px] bg-[#111315] border-l border-[#2b313a] flex flex-col shadow-2xl"
             style={{ animation: 'posFadeIn 180ms ease' }}
           >
             <div className="flex items-center justify-between p-5 border-b border-[#2b313a]">
@@ -442,16 +451,17 @@ export const SuppliersPage: React.FC = () => {
             </div>
 
             {/* Balance strip */}
-            <div className="grid grid-cols-4 gap-3 p-5 border-b border-[#2b313a]">
+            <div className="grid grid-cols-5 gap-2 p-5 border-b border-[#2b313a]">
               {[
                 { label: 'Total Purchased', val: fmt(drawerSupplier.total_purchased), cls: 'text-white' },
                 { label: 'Total Paid', val: fmt(drawerSupplier.total_paid), cls: 'text-green-400' },
+                { label: 'Returns', val: fmt(drawerSupplier.total_returned), cls: drawerSupplier.total_returned > 0 ? 'text-amber-400' : 'text-gray-400' },
                 { label: 'Outstanding', val: fmt(drawerSupplier.outstanding), cls: drawerSupplier.outstanding > 0 ? 'text-red-400' : 'text-gray-400' },
                 { label: 'Advance', val: fmt(drawerSupplier.advance_balance), cls: drawerSupplier.advance_balance > 0 ? 'text-emerald-400' : 'text-gray-400' },
               ].map((k) => (
-                <div key={k.label} className="bg-[#1d222a] rounded-xl p-3">
+                <div key={k.label} className="bg-[#1d222a] rounded-xl p-2.5 min-w-0">
                   <p className="text-[9px] font-bold uppercase tracking-widest text-gray-600">{k.label}</p>
-                  <p className={cn('text-xs font-mono font-bold mt-1', k.cls)}>{k.val}</p>
+                  <p className={cn('text-[11px] font-mono font-bold mt-1 break-words', k.cls)}>{k.val}</p>
                 </div>
               ))}
             </div>
@@ -461,12 +471,12 @@ export const SuppliersPage: React.FC = () => {
               <button
                 onClick={handleExportLedger}
                 disabled={!ledger || ledgerLoading}
-                title="Export purchases and payments to Excel"
+                title="Export purchases, payments and returns to Excel"
                 className="px-3 py-2 text-[10px] font-bold uppercase tracking-widest rounded-lg text-emerald-400 hover:bg-[#2b313a] disabled:opacity-40 flex items-center gap-1.5"
               >
                 <FileSpreadsheet size={12} /> Excel
               </button>
-              {(['purchases', 'payments'] as const).map((t) => (
+              {(['purchases', 'payments', 'returns'] as const).map((t) => (
                 <button
                   key={t}
                   onClick={() => setLedgerTab(t)}
@@ -520,6 +530,44 @@ export const SuppliersPage: React.FC = () => {
                     ))}
                   </tbody>
                 </table>
+              ) : ledgerTab === 'returns' ? (
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-[#1d222a]">
+                      {['Return', 'PO', 'Date', 'Status', 'Credit'].map((h) => (
+                        <th key={h} className="px-4 py-2.5 text-[9px] font-bold uppercase tracking-widest text-gray-600 last:text-right">{h}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#2b313a]">
+                    {ledger.returns.length === 0 ? (
+                      <tr><td colSpan={5} className="px-4 py-8 text-center text-xs text-gray-600">No returns yet.</td></tr>
+                    ) : ledger.returns.map((r) => {
+                      const credit = supplierReturnCredit(r);
+                      return (
+                        <tr key={r.id} onClick={() => setViewReturnId(r.id)} title="Click for details" className="hover:bg-[#1d222a] transition-colors cursor-pointer">
+                          <td className="px-4 py-3 text-xs font-mono font-bold text-white">
+                            {r.reference}
+                            <span className="block text-[9px] font-sans font-semibold uppercase tracking-wide text-gray-600">{r.return_type}</span>
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono text-gray-300">{r.purchases?.reference ?? <span className="text-amber-400/80 font-sans">Not linked</span>}</td>
+                          <td className="px-4 py-3 text-xs text-gray-400">{new Date(r.created_at).toLocaleDateString()}</td>
+                          <td className="px-4 py-3">
+                            <span className={cn('text-[9px] font-bold px-1.5 py-0.5 rounded-md uppercase tracking-wide',
+                              r.status === 'completed' ? 'text-green-400 bg-green-500/10 border border-green-500/20'
+                                : r.status === 'pending' ? 'text-amber-400 bg-amber-500/10 border border-amber-500/20'
+                                : 'text-red-400 bg-red-500/10 border border-red-500/20')}>
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className={cn('px-4 py-3 text-xs font-mono font-bold text-right', credit > 0 ? 'text-amber-400' : credit < 0 ? 'text-red-400' : 'text-gray-500')}>
+                            {r.status === 'completed' ? (credit < 0 ? '+' + fmt(-credit) : fmt(credit)) : '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               ) : (
                 <table className="w-full text-left border-collapse">
                   <thead>
@@ -565,6 +613,8 @@ export const SuppliersPage: React.FC = () => {
           </div>
         </>
       )}
+
+      <SupplierReturnDetailModal returnId={viewReturnId} onClose={() => setViewReturnId(null)} />
 
       {/* ── Add/Edit Modal ─────────────────────────────────────────── */}
       {modalOpen && (

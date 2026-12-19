@@ -265,6 +265,10 @@ export interface SupplierReturn {
   settlement_type: SettlementType | null;
   settlement_notes?: string;
   notes?: string;
+  /** Amount this completed return took off the supplier balance (debit note). */
+  credit_lkr?: number;
+  created_by?: string | null;
+  completed_by?: string | null;
   created_at: string;
   completed_at?: string;
   suppliers?: Pick<Supplier, 'name'>;

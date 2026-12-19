@@ -9,6 +9,8 @@ import type { SupplierWithBalance } from '../services/supplierService';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { SupplierReturnPrint } from '../components/SupplierReturnPrint';
 import { SearchableSelect } from '../components/SearchableSelect';
+import { SupplierReturnDetailModal } from '../components/SupplierReturnDetailModal';
+import { usePermissions } from '../utils/permissions';
 import { cn } from '../lib/utils';
 
 const fmt = (n: number) => 'LKR ' + Number(n).toLocaleString('en-LK', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -22,6 +24,7 @@ const STATUS_CFG: Record<string, { label: string; cls: string }> = {
 interface ReturnItemRow { product_id: string; item_type: 'return' | 'replacement'; quantity: number; unit_value_lkr: number; }
 
 export const SupplierReturnsPage: React.FC = () => {
+  const { roleLabel } = usePermissions();
   const [returns, setReturns] = useState<SupplierReturn[]>([]);
   const [suppliers, setSuppliers] = useState<SupplierWithBalance[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
@@ -30,6 +33,7 @@ export const SupplierReturnsPage: React.FC = () => {
   const [search, setSearch] = useState('');
   const [panelOpen, setPanelOpen] = useState(false);
   const [detailRet, setDetailRet] = useState<SupplierReturn | null>(null);
+  const [viewId, setViewId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
@@ -56,7 +60,8 @@ export const SupplierReturnsPage: React.FC = () => {
 
   const visible = useMemo(() => returns.filter(r =>
     !search || r.reference.toLowerCase().includes(search.toLowerCase()) ||
-    (r.suppliers as any)?.name?.toLowerCase().includes(search.toLowerCase())
+    (r.suppliers as any)?.name?.toLowerCase().includes(search.toLowerCase()) ||
+    r.purchases?.reference?.toLowerCase().includes(search.toLowerCase())
   ), [returns, search]);
 
   const supplierPurchases = useMemo(() =>
@@ -78,11 +83,12 @@ export const SupplierReturnsPage: React.FC = () => {
   async function handleCreate() {
     setFormError('');
     if (!form.supplier_id) { setFormError('Select a supplier'); return; }
+    if (!form.purchase_id) { setFormError('Select the purchase order this return came from'); return; }
     const validItems = items.filter(i => i.product_id && i.quantity > 0 && i.unit_value_lkr > 0);
     if (validItems.length === 0) { setFormError('Add at least one valid item'); return; }
     setSaving(true);
     try {
-      await createSupplierReturn({ supplier_id: form.supplier_id, purchase_id: form.purchase_id || undefined, return_type: form.return_type, notes: form.notes, items: validItems });
+      await createSupplierReturn({ supplier_id: form.supplier_id, purchase_id: form.purchase_id, return_type: form.return_type, notes: form.notes, created_by: roleLabel, items: validItems });
       showToast('Return created');
       setPanelOpen(false);
       setForm({ supplier_id: '', purchase_id: '', return_type: 'return', notes: '' });
@@ -99,8 +105,8 @@ export const SupplierReturnsPage: React.FC = () => {
       return;
     }
     try {
-      await completeSupplierReturn(ret.id, 'even');
-      showToast('Return completed — stock updated');
+      await completeSupplierReturn(ret.id, 'even', undefined, roleLabel);
+      showToast('Return completed — stock updated, supplier balance credited');
       load();
     } catch (e: any) { showToast(e.message, false); }
   }
@@ -109,7 +115,7 @@ export const SupplierReturnsPage: React.FC = () => {
     if (!detailRet) return;
     setSaving(true);
     try {
-      await completeSupplierReturn(detailRet.id, settling.type, settling.notes);
+      await completeSupplierReturn(detailRet.id, settling.type, settling.notes, roleLabel);
       showToast('Exchange completed — stock updated');
       setSettling({ open: false, type: 'even', notes: '' });
       setDetailRet(null);
@@ -165,7 +171,7 @@ export const SupplierReturnsPage: React.FC = () => {
       {/* Search */}
       <div className="relative">
         <Search size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none" />
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by reference or supplier…" className="w-full bg-[#1d222a] border border-[#2b313a] text-gray-300 text-xs rounded-xl py-2.5 pl-9 pr-4 focus:outline-none focus:border-primary/40" />
+        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Search by reference, supplier or PO…" className="w-full bg-[#1d222a] border border-[#2b313a] text-gray-300 text-xs rounded-xl py-2.5 pl-9 pr-4 focus:outline-none focus:border-primary/40" />
         {search && <button onClick={() => setSearch('')} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-500 hover:text-white"><X size={12} /></button>}
       </div>
 
@@ -174,22 +180,23 @@ export const SupplierReturnsPage: React.FC = () => {
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="bg-[#1d222a] border-b border-[#2b313a]">
-              {['Reference', 'Supplier', 'Type', 'Status', 'Return Value', 'Difference', 'Date', ''].map(h => (
+              {['Reference', 'Supplier', 'PO', 'Type', 'Status', 'Return Value', 'Difference', 'Date', ''].map(h => (
                 <th key={h} className="px-5 py-3.5 text-[10px] font-bold uppercase tracking-widest text-gray-500 last:text-right">{h}</th>
               ))}
             </tr>
           </thead>
           <tbody className="divide-y divide-[#2b313a]">
             {loading ? (
-              <tr><td colSpan={8} className="px-5 py-12 text-center"><Loader2 size={20} className="animate-spin text-primary mx-auto" /></td></tr>
+              <tr><td colSpan={9} className="px-5 py-12 text-center"><Loader2 size={20} className="animate-spin text-primary mx-auto" /></td></tr>
             ) : visible.length === 0 ? (
-              <tr><td colSpan={8} className="px-5 py-12 text-center text-sm text-gray-600 font-semibold">No returns found.</td></tr>
+              <tr><td colSpan={9} className="px-5 py-12 text-center text-sm text-gray-600 font-semibold">No returns found.</td></tr>
             ) : visible.map((r, i) => {
               const cfg = STATUS_CFG[r.status];
               return (
-                <tr key={r.id} className="hover:bg-[#1d222a] transition-colors" style={{ animation: 'posFadeIn 200ms ease both', animationDelay: `${i * 20}ms` }}>
+                <tr key={r.id} onClick={() => setViewId(r.id)} title="Click for details" className="hover:bg-[#1d222a] transition-colors cursor-pointer" style={{ animation: 'posFadeIn 200ms ease both', animationDelay: `${i * 20}ms` }}>
                   <td className="px-5 py-3.5 text-sm font-mono font-bold text-white">{r.reference}</td>
                   <td className="px-5 py-3.5 text-xs text-gray-300">{(r.suppliers as any)?.name ?? '—'}</td>
+                  <td className="px-5 py-3.5 text-xs font-mono font-bold">{r.purchases?.reference ?? <span className="text-amber-400/80 font-sans font-semibold">Not linked</span>}</td>
                   <td className="px-5 py-3.5">
                     <span className={cn('text-[9px] font-bold px-2 py-0.5 rounded-md uppercase tracking-wide', r.return_type === 'exchange' ? 'text-blue-400 bg-blue-500/10 border border-blue-500/20' : 'text-orange-400 bg-orange-500/10 border border-orange-500/20')}>{r.return_type}</span>
                   </td>
@@ -203,7 +210,7 @@ export const SupplierReturnsPage: React.FC = () => {
                       : <span className={cn('text-xs font-mono font-bold', r.difference_lkr > 0 ? 'text-red-400' : 'text-emerald-400')}>{r.difference_lkr > 0 ? '+' : ''}{fmt(r.difference_lkr)}</span>}
                   </td>
                   <td className="px-5 py-3.5 text-xs text-gray-500">{new Date(r.created_at).toLocaleDateString()}</td>
-                  <td className="px-5 py-3.5 text-right">
+                  <td className="px-5 py-3.5 text-right" onClick={e => e.stopPropagation()}>
                     <div className="flex items-center justify-end gap-1">
                       {r.status === 'pending' && (
                         <>
@@ -259,9 +266,9 @@ export const SupplierReturnsPage: React.FC = () => {
 
               {form.supplier_id && (
                 <div>
-                  <label className="block text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1">Linked Purchase (Optional)</label>
+                  <label className="block text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-1">Purchase Order (PO) *</label>
                   <select value={form.purchase_id} onChange={e => setForm(p => ({ ...p, purchase_id: e.target.value }))} className="w-full bg-[#1d222a] border border-[#2b313a] text-gray-300 text-xs rounded-xl px-3 py-2.5 focus:outline-none focus:border-primary/40">
-                    <option value="">No linked purchase</option>
+                    <option value="">Select the PO this came from…</option>
                     {supplierPurchases.map(p => <option key={p.id} value={p.id}>{p.reference} — {new Date(p.created_at).toLocaleDateString()}</option>)}
                   </select>
                 </div>
@@ -361,6 +368,8 @@ export const SupplierReturnsPage: React.FC = () => {
           </div>
         </>
       )}
+
+      <SupplierReturnDetailModal returnId={viewId} onClose={() => setViewId(null)} />
 
       {/* Print Modal */}
       {printTarget && (
